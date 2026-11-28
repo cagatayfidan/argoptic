@@ -1,3 +1,5 @@
+mod manifest;
+
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 use std::sync::Arc;
 
