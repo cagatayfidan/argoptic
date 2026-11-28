@@ -210,30 +210,49 @@ document.getElementById("ping-button").addEventListener("click", async () => {
 }
 
 function pluginGateWorkflowTemplate() {
-  // Reference shape only (architecture-notes.md section 5.2/5.4): the
-  // reusable action's internal checks (5.3) and the registry's
-  // attestation verification are implemented and versioned in the
-  // separate `argoptic/plugin-gate-action` repo, not here. This file
-  // wires a plugin repo up to that contract — it is not a reimplementation
-  // of it.
-  return `# Plugin publish gate (argoptic architecture-notes.md section 5).
+  // STATUS: NOT YET LIVE. architecture-notes.md section 5.4 lists the
+  // reusable `argoptic/plugin-gate-action` as a scope note, not something
+  // implemented today. Verified against GitHub directly: as of this
+  // writing the `argoptic` org/user namespace is UNREGISTERED (404 on
+  // both `orgs/argoptic` and `users/argoptic`), so `argoptic/plugin-gate-action`
+  // cannot exist yet either. Shipping a live `uses: argoptic/plugin-gate-action@v1`
+  // + `permissions: id-token: write` into every scaffolded plugin's CI
+  // would be namesquattable: anyone could register that namespace today
+  // and publish a malicious `@v1` that steals the OIDC token this job
+  // would request, or runs arbitrary code with this repo's `GITHUB_TOKEN`.
+  // So the action step and its permission are commented out below, not
+  // wired up live. Do not uncomment them until the real argoptic org has
+  // published `plugin-gate-action` AND you have pinned it to a specific,
+  // reviewed commit SHA (not a mutable tag like `@v1`).
+  return `# Plugin publish gate (argoptic architecture-notes.md section 5) — PLACEHOLDER, NOT YET LIVE.
 #
-# Runs the automated checks from section 5.3 (manifest schema, wasm
-# import vs. \`permissions.host_functions\` consistency, CSP-violation
-# pattern scan, size limits) and, on success, exchanges a short-lived
-# OIDC token for a package-hash-bound attestation (section 5.2). Publish
-# is only accepted by the registry with a valid attestation — this
-# workflow is the only supported way to produce one.
-name: Plugin publish gate
+# architecture-notes.md section 5 DESIGNS an automated gate: manifest
+# schema validation, wasm-import vs. \`permissions.host_functions\`
+# consistency, a CSP-violation pattern scan, size limits (section 5.3),
+# and on success a package-hash-bound OIDC attestation (section 5.2).
+# None of that is implemented or enforced yet.
+#
+# The reusable action this would call, \`argoptic/plugin-gate-action\`,
+# does not exist. Verified directly against GitHub: the \`argoptic\`
+# org/user namespace is currently UNREGISTERED. That means the \`uses:\`
+# reference below is commented out on purpose — until the real argoptic
+# org claims that namespace and publishes the action, pointing CI at it
+# (especially with \`permissions: id-token: write\`) would let anyone who
+# registers \`github.com/argoptic\` first steal this job's OIDC token or
+# run arbitrary code with this repo's GITHUB_TOKEN.
+#
+# TODO(plugin author): this action does not exist yet — DO NOT uncomment
+# the step below (or add \`id-token: write\` to \`permissions:\`) until
+# argoptic/plugin-gate-action is real and you have pinned it to a
+# specific, reviewed commit SHA. Until then, publish review for this
+# plugin is a MANUAL step — see README.md and
+# .claude/agents/plugin-developer.md for the current (human) process.
+name: Plugin publish gate (placeholder — not yet live)
 
 on:
   push:
     tags:
       - "v*"
-
-permissions:
-  id-token: write # required for the OIDC token exchange in section 5.2
-  contents: read
 
 jobs:
   gate:
@@ -241,14 +260,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Runs the section 5.3 checklist locally/in-CI and, if every check
-      # passes, requests + submits the attestation described in section
-      # 5.2. See https://github.com/argoptic/plugin-gate-action for what
-      # this step actually does — it is intentionally not reimplemented
-      # inline here so every plugin repo stays on one versioned contract.
-      - uses: argoptic/plugin-gate-action@v1
-        with:
-          manifest-path: manifest.json
+      - name: Publish gate is not implemented yet
+        run: |
+          echo "::warning::argoptic/plugin-gate-action does not exist yet (argoptic GitHub namespace is unregistered as of this scaffold's authoring)."
+          echo "::warning::This workflow is a placeholder and does not run the section 5.3 checks. Publish review is currently manual."
+
+      # --- Not yet live. Do not uncomment until plugin-gate-action is real ---
+      # Add this to the workflow-level \`permissions:\` block above (there is
+      # none today, on purpose, since nothing below needs it yet):
+      #   permissions:
+      #     id-token: write # only meaningful once the action below is real
+      #     contents: read
+      #
+      # - uses: argoptic/plugin-gate-action@<pin-to-a-reviewed-commit-sha>
+      #   with:
+      #     manifest-path: manifest.json
 `;
 }
 
@@ -298,9 +324,13 @@ You write and maintain **this repository**: a single third-party plugin for the 
 - The only way UI code reaches the wasm module is \`window.parent.postMessage({ type: "call_wasm", fn, args, requestId }, ...)\`, with the response arriving as a \`message\` event keyed by the same \`requestId\` (see \`ui/main.js\`). There is no direct \`fetch\`/\`invoke\` path into the host or into \`src/lib.rs\` — don't add one.
 - Prefer the shared design-system bundle (\`/design-system/v1/bundle.css\` + \`.../bundle.js\`, already \`'self'\` and already linked in \`ui/index.html\`) over hand-rolled styling. It's not technically enforced, but CI soft-flags UI that never references it and uses raw hex/rgb colors instead — treat that flag as something to actually address, not ignore.
 
-## The publish gate (\`.github/workflows/plugin-gate.yml\`)
+## The publish gate (\`.github/workflows/plugin-gate.yml\`) — DESIGNED, NOT YET LIVE
 
-Pushing a \`v*\` tag triggers the automated checks: manifest schema validation, wasm-import-vs-\`host_functions\` consistency, the CSP/script-injection scan above, and package size limits (wasm ≤ 20 MB, ui bundle ≤ 10 MB). Passing all of them is what lets the workflow request the publish attestation — there is no way to publish without pushing a tag that passes this workflow. Any failure here is yours to fix in this repo; the workflow itself (\`argoptic/plugin-gate-action@v1\`) is maintained upstream, not something to patch around locally.
+argoptic's architecture notes (section 5) *design* an automated publish gate that would run on a \`v*\` tag push: manifest schema validation, wasm-import-vs-\`host_functions\` consistency, the CSP/script-injection scan above, package size limits (wasm ≤ 20 MB, ui bundle ≤ 10 MB), and — if all of that passes — an OIDC-backed, package-hash-bound attestation the registry would require before accepting a publish.
+
+**None of that is implemented or enforced today.** The reusable action it depends on, \`argoptic/plugin-gate-action\`, does not exist yet — the \`argoptic\` GitHub namespace itself is currently unregistered. Because of that, the generated \`.github/workflows/plugin-gate.yml\` ships with the actual gate step commented out (see the \`TODO\` in that file) instead of a live \`uses: argoptic/plugin-gate-action@v1\` — pointing CI at an action that doesn't exist yet, especially with \`permissions: id-token: write\`, would let anyone who registers that namespace first steal this job's OIDC token or run arbitrary code with this repo's \`GITHUB_TOKEN\`. Do not uncomment that step until the real argoptic org has published the action and you've pinned it to a reviewed commit SHA, not a mutable tag.
+
+Until that gate actually ships, treat publish review for this plugin as a **manual** step: run the section 5.3 checklist above yourself before anyone installs this plugin, and don't describe this workflow to anyone — including future-you — as an enforced security boundary. It isn't one yet.
 
 ## Ground rules
 
@@ -320,7 +350,7 @@ An argoptic plugin, scaffolded by \`create-plugin.js\`.
 - \`manifest.json\` — plugin identity + permissions (argoptic host contract).
 - \`Cargo.toml\` / \`src/lib.rs\` — the wasm guest module (extism-pdk).
 - \`ui/\` — the plugin's iframe'd UI, served by the host under a strict CSP.
-- \`.github/workflows/plugin-gate.yml\` — the publish gate; triggers on \`v*\` tags.
+- \`.github/workflows/plugin-gate.yml\` — publish gate, **designed but not yet live** (see the \`TODO\` inside it); triggers on \`v*\` tags but its actual check/attestation step is commented out until \`argoptic/plugin-gate-action\` exists.
 - \`.claude/agents/plugin-developer.md\` — a Claude Code persona that knows this plugin's manifest schema, extism PDK contract, and CI gate checklist. Use it (\`@plugin-developer\` or the default agent, depending on your Claude Code setup) when working in this repo.
 
 ## Build
@@ -330,9 +360,9 @@ cargo build --release --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/plugin.wasm module.wasm
 \`\`\`
 
-## Publish
+## Publish — gate designed, not yet live
 
-Push a \`v*\` tag. \`.github/workflows/plugin-gate.yml\` runs the automated checks and, if they pass, requests the publish attestation — see the plugin-developer agent persona for what those checks cover, and \`npm run create-plugin\` / the argoptic SDK docs for anything not covered here.
+\`.github/workflows/plugin-gate.yml\` documents the automated checks argoptic's publish gate is *designed* to run (architecture-notes.md section 5), but the reusable action it depends on (\`argoptic/plugin-gate-action\`) doesn't exist yet, so that step ships commented out rather than live. Do not uncomment it until that action is published by the real \`argoptic\` org and pinned to a reviewed commit SHA — see the comments in the workflow file for why. Until then, publish review for this plugin is a manual step; see the plugin-developer agent persona for the checklist to run yourself.
 
 Plugin id: \`${pluginId}\`.
 `;
