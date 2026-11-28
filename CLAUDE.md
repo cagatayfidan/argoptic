@@ -1,4 +1,4 @@
-# tauri_lens — Agent Coordination Policy
+# argoptic — Agent Coordination Policy
 
 Bu proje 9 persistent subagent kullanıyor. Subagent'lar birbirini çağıramaz (Agent tool'u sadece ana session'da var) — koordinasyon, paralel dağıtım VE agent'lar arası bilgi aktarımı sorumluluğu **ana session'a (sana)** ait. Bu dosya, proje yöneticisi rolünü sen (orchestrator) nasıl üstleneceğini tanımlar. Tüm developer agent'ları ayrıca `CODING_STANDARDS.md`'ye uyar.
 

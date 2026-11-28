@@ -1,6 +1,6 @@
-# Tauri + React + Typescript
+# Argoptic
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+Cross-platform desktop platform (Tauri v2 + React + TypeScript) with a sandboxed, out-of-process plugin ecosystem. See `architecture-notes.md` for the full architecture and `CLAUDE.md` for the agent workflow.
 
 ## Recommended IDE Setup
 

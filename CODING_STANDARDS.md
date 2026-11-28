@@ -1,4 +1,4 @@
-# tauri_lens — Coding Standards
+# argoptic — Coding Standards
 
 Tüm developer agent'ları (`rust-backend-engineer`, `plugin-runtime-engineer`, `frontend-engineer`, `plugin-sdk-engineer`, `design-system-engineer`) ve bu projede kod yazan herkes için standart prensipler. `architect` ve `security` bu prensiplere göre review yapar.
 

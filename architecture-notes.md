@@ -1,6 +1,6 @@
 # Desktop App Architecture with Rust, JS, Native WebView & Plugin Ecosystem
 
-## Project Decisions (Lens-benzeri platform, plugin desteği ile)
+## Project Decisions (Argoptic — plugin destekli, cross-platform masaüstü platformu)
 - **Frontend:** React
 - **Embedded server:** axum, en baştan kurulacak (log/metrik streaming, subprocess plugin'ler ve dış HTTP erişimi için WebSocket/HTTP esnekliği hedefleniyor)
 - **Plugin isolation:** Wasm, sandbox'lı veri/iş mantığı için (host capability-based erişim verir); UI render için JS/iframe katmanı ayrı tutulacak — Wasm DOM'a erişemez. Çalışma zamanı izolasyonu **out-of-process** (ayrı plugin-host process'i) olacak — detay için bkz. "4.3 Wasm Çalışma Zamanı İzolasyonu" bölümü.
@@ -69,7 +69,7 @@ To let end-users install third-party extensions dynamically (like VS Code or Obs
 Plugin'ler kullanıcı veri dizininde, versiyon başına ayrı klasörde tutulur — bu sayede eski versiyonlar rollback için saklanabilir ve aktif versiyon tek bir symlink/pointer ile seçilir:
 
 ```
-~/.tauri_lens/
+~/.argoptic/
 └── plugins/
     └── <plugin-id>/
         ├── active -> versions/1.2.0/        # sembolik link (yoksa config'te "active_version" alanı)
@@ -120,7 +120,7 @@ Plugin'ler kullanıcı veri dizininde, versiyon başına ayrı klasörde tutulur
 - `storage_scope: "own"`: plugin sadece kendi `plugin-data/<plugin-id>/` dizinine erişebilir, başka plugin'in verisine asla erişemez.
 
 ### 4.3 Wasm Çalışma Zamanı İzolasyonu — Out-of-Process Plugin Host (ZORUNLU karar)
-Wasm'ın kendi memory-safety sandbox'ı yeterli görülmedi — **her plugin kendi OS process'inde** çalışacak. Gerekçe: wasmtime/extism runtime'ının kendisinde çıkabilecek bir escape bug'ı, veya plugin-host'un kontrolsüz CPU/handle tüketimi, ana Tauri/UI process'ini hiçbir şekilde etkilememeli. Bu, VS Code'un extension host'u ve Lens'in kendi plugin modeliyle aynı prensip.
+Wasm'ın kendi memory-safety sandbox'ı yeterli görülmedi — **her plugin kendi OS process'inde** çalışacak. Gerekçe: wasmtime/extism runtime'ının kendisinde çıkabilecek bir escape bug'ı, veya plugin-host'un kontrolsüz CPU/handle tüketimi, ana Tauri/UI process'ini hiçbir şekilde etkilememeli. Bu, VS Code'un extension host modeliyle aynı prensip.
 
 **Süreç modeli:**
 - Ayrı, ince bir binary: `plugin-host` (aynı Cargo workspace'inde `src-tauri/src/bin/plugin-host.rs` veya bağımsız crate). Tek işi: tek bir plugin'in manifest + `.wasm`'ını yükleyip extism üzerinden çalıştırmak, parent process ile stdio üzerinden JSON-RPC konuşmak.
@@ -148,7 +148,7 @@ Wasm'ın kendi memory-safety sandbox'ı yeterli görülmedi — **her plugin ken
 ### 4.5 Uçtan Uca Akış (Örnek: `com.example.pod-metrics`)
 4.1-4.5'teki parçaların birbirine nasıl bağlandığını somutlaştırmak için, tek bir plugin çağrısının baştan sona izlediği yol:
 
-1. **Kurulum:** `~/.tauri_lens/plugins/com.example.pod-metrics/versions/1.0.0/` içine manifest+wasm+ui kopyalanır, `active` bu versiyona işaret eder. Henüz kod çalışmaz.
+1. **Kurulum:** `~/.argoptic/plugins/com.example.pod-metrics/versions/1.0.0/` içine manifest+wasm+ui kopyalanır, `active` bu versiyona işaret eder. Henüz kod çalışmaz.
 2. **Aktivasyon:** Panel açıldığında ana process manifest'i okuyup izinleri hafızaya alır, `plugin-host.exe` child process'ini spawn eder, Windows Job Object'e bağlar, stdin/stdout pipe'lar (IPC hattı burada açılır).
 3. **Wasm yükleme:** plugin-host kendi extism runtime'ında `module.wasm`'ı instantiate eder — **1. sandbox katmanı**: Wasm kendi lineer belleği dışına çıkamaz, host process belleğini okuyamaz.
 4. **UI render:** Ana React uygulaması `<iframe sandbox="allow-scripts" src=".../plugins/com.example.pod-metrics/">` açar, axum sıkı CSP ile `ui/index.html`'i servis eder — **2. sandbox katmanı**: farklı origin + sandbox, ana uygulamanın cookie/localStorage/DOM'una erişim yok.
@@ -182,10 +182,10 @@ Wasm'ın kendi memory-safety sandbox'ı yeterli görülmedi — **her plugin ken
 **Problem:** Kötü niyetli bir yazar workflow'u hiç çalıştırmadan, ya da çalıştırıp farklı bir paketi registry'ye direkt upload ederek gate'i atlayabilir. **Çözüm:** GitHub Actions OIDC id-token exchange + backend tarafında imzalanan, paketin tam sha256 hash'ine bağlı kısa ömürlü bir attestation. (Bu, npm "provenance" ve PyPI "trusted publishing"in temelindeki Sigstore/SLSA keyless-signing deseniyle aynı — kendi kriptografik şemamızı icat etmiyoruz.)
 
 **Akış:**
-1. Plugin yazarı reposuna bizim sağladığımız reusable workflow'u ekler: `tauri-lens/plugin-gate-action@v1`, `.github/workflows/plugin-gate.yml` içinde, tag push'ta (`refs/tags/v*`) tetiklenecek şekilde.
+1. Plugin yazarı reposuna bizim sağladığımız reusable workflow'u ekler: `argoptic/plugin-gate-action@v1`, `.github/workflows/plugin-gate.yml` içinde, tag push'ta (`refs/tags/v*`) tetiklenecek şekilde.
 2. Workflow, Section 5.3'teki kontrolleri çalıştırır. Herhangi biri fail ederse workflow durur, attestation hiç talep edilmez.
 3. Tüm kontroller geçerse, final paketin (manifest.json + module.wasm + ui/ + assets/, deterministic/sorted-path tar) sha256'sı hesaplanır → `package_hash`.
-4. Workflow, `permissions: id-token: write` ile GitHub'dan audience=`https://registry.tauri-lens.dev` olan kısa ömürlü bir OIDC JWT alır (`core.getIDToken()`).
+4. Workflow, `permissions: id-token: write` ile GitHub'dan audience=`https://registry.argoptic.dev` olan kısa ömürlü bir OIDC JWT alır (`core.getIDToken()`).
 5. Workflow bu JWT + `package_hash`'i registry'nin `POST /v1/attestations` endpoint'ine gönderir:
    ```json
    { "package_hash": "sha256:...", "plugin_id": "com.example.pod-metrics", "version": "1.2.0", "oidc_token": "<GitHub-signed JWT>" }
@@ -230,4 +230,4 @@ Wasm'ın kendi memory-safety sandbox'ı yeterli görülmedi — **her plugin ken
 - Yeni backend endpoint: `POST /v1/attestations` (OIDC doğrulama + Ed25519 imzalama).
 - Publish endpoint'i (`POST /v1/plugins/:id/versions`) attestation doğrulama adımı ile genişler (hash eşleşmesi + imza + expiry + tek-kullanım).
 - Plugin registration akışına `source_repo` claim alanı eklenir (registry metadata'sında saklanır, transfer akışı insan onaylı).
-- Reusable GitHub Action (`tauri-lens/plugin-gate-action`) ayrı bir repo olarak dağıtılır; Section 5.3 kontrolleri + Section 5.2 OIDC/attestation akışını implemente eder.
+- Reusable GitHub Action (`argoptic/plugin-gate-action`) ayrı bir repo olarak dağıtılır; Section 5.3 kontrolleri + Section 5.2 OIDC/attestation akışını implemente eder.
