@@ -52,6 +52,15 @@ Building the Rust side on Windows has a specific trap worth knowing about up fro
 - You need the **Visual Studio Build Tools** (the "Desktop development with C++" workload) installed, and the MSVC environment set up via `vcvars64.bat` (or by launching from a "Developer PowerShell for VS" shortcut) before `cargo build`/`npm run tauri dev` can find `link.exe`, `cl.exe`, etc.
 - **Run the build from PowerShell**, with `cargo` and the vcvars-configured MSVC toolchain on `PATH`, rather than from Bash. `npm install` and the frontend-only scripts are fine from either shell; it's specifically the Rust/Tauri compile step that's sensitive to this.
 
+### Building on macOS / Linux
+
+Neither platform has an equivalent "run from the right shell" trap — `cargo build`/`npm run tauri dev` work from any standard POSIX shell. You do need the native toolchain/webview dependencies Tauri itself requires, both already covered by the [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) page linked above:
+
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`).
+- **Linux:** the distro's WebKitGTK/libsoup/libayatana-appindicator development packages (exact package names vary by distro; see the prerequisites page).
+
+Cross-platform status, including what's still Windows-only (e.g. the OS-level plugin-host resource limiter), is tracked in [`architecture-notes.md`](./architecture-notes.md) section 4.8.
+
 ## Contributing
 
 See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for the branch-per-issue workflow, issue labels, and how this project uses Claude Code agents during development.
