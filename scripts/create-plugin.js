@@ -187,6 +187,11 @@ let nextRequestId = 0;
 const pending = new Map();
 
 window.addEventListener("message", (event) => {
+  // Mirror the host's own check (src/hooks/usePluginBridge.ts): only trust
+  // messages that actually came from our parent frame, not any other
+  // window that might get a reference to this iframe.
+  if (event.source !== window.parent) return;
+
   const { requestId, payload, error } = event.data ?? {};
   const resolve = pending.get(requestId);
   if (!resolve) return;
