@@ -1,6 +1,6 @@
 # argoptic — Agent Coordination Policy
 
-Bu proje 10 persistent subagent kullanıyor. Subagent'lar birbirini çağıramaz (Agent tool'u sadece ana session'da var) — koordinasyon, paralel dağıtım VE agent'lar arası bilgi aktarımı sorumluluğu **ana session'a (sana)** ait. Bu dosya, proje yöneticisi rolünü sen (orchestrator) nasıl üstleneceğini tanımlar. Tüm developer agent'ları ayrıca `CODING_STANDARDS.md`'ye uyar.
+Bu proje 11 persistent subagent kullanıyor. Subagent'lar birbirini çağıramaz (Agent tool'u sadece ana session'da var) — koordinasyon, paralel dağıtım VE agent'lar arası bilgi aktarımı sorumluluğu **ana session'a (sana)** ait. Bu dosya, proje yöneticisi rolünü sen (orchestrator) nasıl üstleneceğini tanımlar. Tüm developer agent'ları ayrıca `CODING_STANDARDS.md`'ye uyar.
 
 ## Ne zaman hangi agent
 
@@ -19,6 +19,7 @@ Bu proje 10 persistent subagent kullanıyor. Subagent'lar birbirini çağıramaz
 - **design-system-engineer** — shadcn/ui component kütüphanesini kurar/kodlar, plugin iframe'lerine dağıtım mekanizmasını uygular.
 - **plugin-sdk-engineer** — üçüncü taraf plugin yazarlarına yönelik CLI/PDK/CI-CD-gate tooling (architecture-notes.md section 5'in author-tarafı).
 - **qa-engineer** — test yazar/korur; security'nin bulduğu her şeyin regression testi olmalı.
+- **technical-writer** — README/CONTRIBUTING/CHANGELOG, dışa dönük dokümantasyon. **Lisans metnini kendi başına finalize edemez** — kullanıcı lisansı seçene kadar LICENSE dosyasına dokunmaz, seçildiğinde de PR'ı kullanıcının kendi onayı gerekir (agent sign-off yetmez).
 
 **Not — "security engineer" kasıtlı olarak yok:** Review (security) ile fix (rust-backend-engineer/plugin-runtime-engineer) ayrı kişiler/agent'lar olmalı — aksi halde reviewer kendi bulgusunu kendi onaylar, bu ayrımı bozar.
 
