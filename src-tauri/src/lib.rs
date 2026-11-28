@@ -7,6 +7,7 @@
 pub mod manifest;
 mod plugin_install;
 mod plugin_lifecycle;
+mod plugin_ui;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 use std::sync::Arc;
@@ -95,7 +96,13 @@ pub fn run() {
                     server_state.clone(),
                     require_token,
                 ))
-                .with_state(server_state);
+                .with_state(server_state)
+                // architecture-notes.md 4.4/4.6: plugin UI static files are
+                // read-only and take no per-launch token, unlike `/api/*`
+                // above — merged in as its own sub-router (with its own CSP
+                // layer) so that distinction stays structural, not just a
+                // comment.
+                .merge(plugin_ui::router());
 
             tauri::async_runtime::spawn(async move {
                 let listener = tokio::net::TcpListener::from_std(listener)

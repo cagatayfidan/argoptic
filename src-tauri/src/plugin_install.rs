@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::manifest::{self, ManifestError, PluginManifest};
+use crate::manifest::{self, ManifestError, PathSegment, PluginManifest};
 
 #[derive(Debug)]
 pub enum InstallError {
@@ -36,6 +36,18 @@ pub enum InstallError {
     /// isolation guarantee in architecture-notes.md 4.6, so this is rejected
     /// outright rather than silently colliding on disk.
     CaseInsensitiveIdCollision { new_id: String, existing_id: String },
+    /// The `active` pointer file's contents don't parse as a valid
+    /// `PathSegment` (architecture-notes.md 4.1/4.4's axum plugin-UI route
+    /// relies on this). `write_active_pointer` only ever writes an
+    /// already-validated version string, so this should be unreachable in
+    /// practice — but the file lives on disk under the user's own profile,
+    /// so defense in depth (CODING_STANDARDS.md #5) says re-validate rather
+    /// than trust it blindly before joining it onto a real path.
+    InvalidActiveVersion {
+        plugin_id: String,
+        raw: String,
+        reason: String,
+    },
     Io(io::Error),
 }
 
@@ -58,6 +70,14 @@ impl fmt::Display for InstallError {
                 "plugin id '{new_id}' case-insensitively collides with already-installed plugin '{existing_id}' \
                  (NTFS is case-insensitive but case-preserving, so these would be the same physical directory on disk)"
             ),
+            InstallError::InvalidActiveVersion {
+                plugin_id,
+                raw,
+                reason,
+            } => write!(
+                f,
+                "plugin '{plugin_id}' has an invalid 'active' pointer value '{raw}': {reason}"
+            ),
             InstallError::Io(e) => write!(f, "install failed: {e}"),
         }
     }
@@ -70,7 +90,8 @@ impl std::error::Error for InstallError {
             InstallError::Io(e) => Some(e),
             InstallError::HomeDirUnavailable
             | InstallError::VersionAlreadyInstalled { .. }
-            | InstallError::CaseInsensitiveIdCollision { .. } => None,
+            | InstallError::CaseInsensitiveIdCollision { .. }
+            | InstallError::InvalidActiveVersion { .. } => None,
         }
     }
 }
@@ -108,8 +129,11 @@ pub fn install_plugin(package_dir: &Path) -> Result<InstalledPlugin, InstallErro
     install_plugin_into(package_dir, &argoptic_root()?)
 }
 
-/// `~/.argoptic`.
-fn argoptic_root() -> Result<PathBuf, InstallError> {
+/// `~/.argoptic`. `pub(crate)` rather than private: the axum plugin-UI route
+/// (`lib.rs`) also needs to resolve the real root to find an installed
+/// plugin's active `ui/` directory, and must not grow a second,
+/// drift-prone copy of this lookup (CODING_STANDARDS.md #10).
+pub(crate) fn argoptic_root() -> Result<PathBuf, InstallError> {
     dirs::home_dir()
         .map(|home| home.join(".argoptic"))
         .ok_or(InstallError::HomeDirUnavailable)
@@ -219,6 +243,34 @@ fn write_active_pointer(plugin_root: &Path, version: &str) -> io::Result<()> {
 pub(crate) fn read_active_version(root: &Path, plugin_id: &str) -> Result<String, InstallError> {
     let content = fs::read_to_string(root.join("plugins").join(plugin_id).join("active"))?;
     Ok(content.trim().to_string())
+}
+
+/// Resolves the `ui/` directory of `plugin_id`'s currently active version
+/// under `root` — what axum's plugin-UI static route
+/// (architecture-notes.md 4.4) serves from. `plugin_id` is already a
+/// validated `PathSegment` (the route handler validates the raw HTTP path
+/// parameter before calling this), so only the version string read back
+/// from the `active` pointer file still needs validating here before it's
+/// joined onto a real path (see `InstallError::InvalidActiveVersion`).
+pub(crate) fn resolve_active_ui_dir(
+    root: &Path,
+    plugin_id: &PathSegment,
+) -> Result<PathBuf, InstallError> {
+    let active_raw = read_active_version(root, plugin_id.as_str())?;
+    let version = PathSegment::new(&active_raw).map_err(|reason| {
+        InstallError::InvalidActiveVersion {
+            plugin_id: plugin_id.as_str().to_string(),
+            raw: active_raw,
+            reason,
+        }
+    })?;
+
+    let version_dir = root
+        .join("plugins")
+        .join(plugin_id.as_str())
+        .join("versions")
+        .join(version.as_str());
+    Ok(version_dir.join("ui"))
 }
 
 /// Recursively copies every entry under `src` into `dest` (which must
