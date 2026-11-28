@@ -218,12 +218,15 @@ impl PluginLifecycleManager {
         }
     }
 
+    /// Routes every IPC-failure path (write error, dropped reply channel,
+    /// watchdog timeout) through `kill_handle()` — the same helper
+    /// `activate()`/`shutdown_all()` use — instead of calling `start_kill()`
+    /// directly. The handle is reachable from the map until the next
+    /// `activate()`/`shutdown_all()` reaps it, so this isn't a real orphan
+    /// either way, but a second kill path that forgets to `wait()` is still
+    /// an inconsistency worth avoiding (issue #28).
     async fn mark_unhealthy_and_kill(&self, plugin_id: &str) {
-        let mut handles = self.handles.lock().await;
-        if let Some(handle) = handles.get_mut(plugin_id) {
-            handle.healthy.store(false, Ordering::SeqCst);
-            let _ = handle.child.start_kill();
-        }
+        self.kill_handle(plugin_id).await;
     }
 
     /// Removes and terminates `plugin_id`'s handle, if one exists, waiting
@@ -711,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn non_responsive_child_times_out_and_is_marked_unhealthy() {
+    fn non_responsive_child_times_out_and_is_killed_via_kill_handle() {
         tauri::async_runtime::block_on(async {
             let manager = PluginLifecycleManager::new();
             let manifest = Arc::new(manifest_with(false, &[], &[]));
@@ -719,6 +722,16 @@ mod tests {
                 .activate("test-plugin".to_string(), hanging_command(), manifest)
                 .await
                 .expect("spawning the dummy hanging child should succeed");
+
+            let pid = {
+                let handles = manager.handles.lock().await;
+                handles
+                    .get("test-plugin")
+                    .unwrap()
+                    .child
+                    .id()
+                    .expect("child should still have a pid right after spawn")
+            };
 
             let result = manager
                 .call_with_timeout(
@@ -733,11 +746,20 @@ mod tests {
                 "expected a watchdog timeout, got {result:?}"
             );
 
-            let handles = manager.handles.lock().await;
-            let handle = handles.get("test-plugin").unwrap();
+            // `mark_unhealthy_and_kill` must route through `kill_handle()`
+            // (issue #28): the handle is removed from the map immediately
+            // rather than being merely flagged and left for a later
+            // `activate()`/`shutdown_all()` to reap...
             assert!(
-                !handle.healthy.load(Ordering::SeqCst),
-                "plugin should be marked unhealthy after a watchdog timeout"
+                manager.handles.lock().await.get("test-plugin").is_none(),
+                "watchdog timeout must remove the handle via kill_handle(), \
+                 not just flag it unhealthy and leave it in the map"
+            );
+            // ...and the child must have actually been wait()ed on, not
+            // just signaled with start_kill().
+            assert!(
+                !pid_is_running(pid),
+                "kill_handle() must wait() for the child to exit, not just start_kill() it"
             );
         });
     }
