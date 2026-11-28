@@ -70,7 +70,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             get_server_info,
-            plugin_lifecycle::activate_plugin
+            plugin_lifecycle::activate_plugin,
+            plugin_lifecycle::call_plugin_function
         ])
         .manage(Arc::new(plugin_lifecycle::PluginLifecycleManager::new()))
         .setup(|app| {
