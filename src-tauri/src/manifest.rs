@@ -14,6 +14,18 @@ use std::path::{Component, Path, PathBuf};
 use serde::de::{self, Deserializer};
 use serde::Deserialize;
 
+/// Character whitelist shared by `PathSegment` and `SafeRelativePath` (issue #24):
+/// only `[A-Za-z0-9._-]` is accepted for any individual path component. This
+/// closes Windows-reserved characters (`<>:"|?*`) and any lookalike/Unicode
+/// homoglyph of them in one place, instead of blacklisting characters as they're
+/// discovered — a plain ASCII byte check also means no non-ASCII byte (which is
+/// exactly what a homoglyph encodes as) can ever pass.
+fn is_whitelisted_path_component(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// A path from the manifest that is guaranteed relative and cannot escape the
 /// plugin's own version directory (no `..`, no absolute/drive/root paths).
 /// Closes the path-traversal gap called out in architecture-notes.md section 5.3.
@@ -29,20 +41,20 @@ impl SafeRelativePath {
         if raw.is_empty() {
             return Err("path must not be empty".to_string());
         }
-        // `Path::components()` cannot see a `:` that isn't in drive-prefix
-        // position: on NTFS it marks the start of an Alternate Data Stream
-        // name, which `fs::write`/friends happily create but `read_dir`/
-        // `metadata().len()` never surface (verified against real NTFS,
-        // see issue #23 round-3 review). No legitimate manifest path needs
-        // a colon, so reject it outright rather than trying to special-case
-        // ADS syntax through the `Component` enum.
-        if raw.contains(':') {
-            return Err(format!("path '{raw}' must not contain ':'"));
-        }
         let path = Path::new(raw);
         for component in path.components() {
             match component {
-                Component::Normal(_) | Component::CurDir => {}
+                Component::CurDir => {}
+                Component::Normal(part) => {
+                    // `part` is always a substring of `raw` (which is itself a
+                    // valid UTF-8 `&str`), so this can never fail in practice.
+                    let part = part.to_str().unwrap_or_default();
+                    if !is_whitelisted_path_component(part) {
+                        return Err(format!(
+                            "path '{raw}' segments must only contain [A-Za-z0-9._-] characters"
+                        ));
+                    }
+                }
                 Component::ParentDir => {
                     return Err(format!("path '{raw}' must not contain '..'"))
                 }
@@ -82,10 +94,12 @@ impl<'de> Deserialize<'de> for SafeRelativePath {
 /// still a `Component::Prefix`, and `PathBuf::push`/`.join()` discards the
 /// entire existing buffer when such a component is pushed — a single
 /// `Component::Normal` is the only shape that is safe to join onto a real
-/// path without that or any other special-casing. On top of that, any `:`
-/// not in drive-prefix position (e.g. `"other-plugin:hidden"`) is rejected
-/// by a literal `contains(':')` check, since `Component`-based parsing
-/// cannot see NTFS Alternate Data Stream syntax at all — see `SafeRelativePath::parse`.
+/// path without that or any other special-casing. On top of that, the single
+/// `Component::Normal`'s text must pass the `[A-Za-z0-9._-]` whitelist
+/// (`is_whitelisted_path_component`, issue #24) — this rejects any `:` not in
+/// drive-prefix position (e.g. `"other-plugin:hidden"`, invisible to
+/// `Component`-based parsing per `SafeRelativePath::parse`) along with every
+/// other Windows-reserved character and non-ASCII lookalike in one check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathSegment(String);
 
@@ -98,19 +112,13 @@ impl PathSegment {
         if raw.is_empty() {
             return Err("must not be empty".to_string());
         }
-        // See `SafeRelativePath::parse` — a non-prefix `:` (NTFS ADS
-        // separator) is invisible to `Path::components()` and must be
-        // rejected explicitly.
-        if raw.contains(':') {
-            return Err(format!(
-                "'{raw}' must be a single path segment (no separators, '.', '..', or drive/root prefix)"
-            ));
-        }
         let mut components = Path::new(raw).components();
         match (components.next(), components.next()) {
-            (Some(Component::Normal(_)), None) => Ok(PathSegment(raw.to_string())),
+            (Some(Component::Normal(_)), None) if is_whitelisted_path_component(raw) => {
+                Ok(PathSegment(raw.to_string()))
+            }
             _ => Err(format!(
-                "'{raw}' must be a single path segment (no separators, '.', '..', or drive/root prefix)"
+                "'{raw}' must be a single path segment containing only [A-Za-z0-9._-] characters"
             )),
         }
     }
@@ -502,6 +510,74 @@ mod tests {
           "name": "ADS",
           "entry": { "wasm": "module.wasm", "ui": "ui/index.html" },
           "permissions": { "filesystem": ["real-plugin-id:evilstream"] }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn id_rejects_windows_reserved_character() {
+        let json = r#"
+        {
+          "id": "com.example|pod-metrics",
+          "version": "1.0.0",
+          "name": "Reserved Char",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn id_rejects_whitespace() {
+        let json = r#"
+        {
+          "id": "com example pod-metrics",
+          "version": "1.0.0",
+          "name": "Whitespace",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn id_rejects_unicode_homoglyph() {
+        // Cyrillic 'а' (U+0430) visually mimics ASCII 'a' but is a different
+        // byte sequence; the whitelist rejects it as a non-ASCII byte.
+        let json = r#"
+        {
+          "id": "com.exаmple.pod-metrics",
+          "version": "1.0.0",
+          "name": "Homoglyph",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn entry_path_rejects_windows_reserved_character() {
+        let json = r#"
+        {
+          "id": "com.example.pod-metrics",
+          "version": "1.0.0",
+          "name": "Reserved Char",
+          "entry": { "wasm": "mod<ule>.wasm", "ui": "ui/index.html" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn filesystem_permission_rejects_windows_reserved_character() {
+        let json = r#"
+        {
+          "id": "com.example.pod-metrics",
+          "version": "1.0.0",
+          "name": "Reserved Char",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" },
+          "permissions": { "filesystem": ["data?store"] }
         }
         "#;
         assert!(serde_json::from_str::<PluginManifest>(json).is_err());
