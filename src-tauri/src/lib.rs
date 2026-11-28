@@ -1,4 +1,10 @@
-mod manifest;
+// `pub` so the `plugin-host` bin target (a separate, less-trusted process,
+// architecture-notes.md 4.3) can load manifests with the exact same
+// validated `PluginManifest` type the main process uses — no second,
+// drifting copy of the permission-bearing parse logic (CODING_STANDARDS.md
+// #9/#10). `plugin_lifecycle` stays private: its contents are the main
+// process's own policy decisions, which `plugin-host` must never reach into.
+pub mod manifest;
 mod plugin_lifecycle;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
