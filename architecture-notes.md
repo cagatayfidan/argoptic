@@ -4,7 +4,7 @@
 - **Frontend:** React
 - **Embedded server:** axum, en baştan kurulacak (log/metrik streaming, subprocess plugin'ler ve dış HTTP erişimi için WebSocket/HTTP esnekliği hedefleniyor)
 - **Plugin isolation:** Wasm, sandbox'lı veri/iş mantığı için (host capability-based erişim verir); UI render için JS/iframe katmanı ayrı tutulacak — Wasm DOM'a erişemez. Çalışma zamanı izolasyonu **out-of-process** (ayrı plugin-host process'i) olacak — detay için bkz. "4.3 Wasm Çalışma Zamanı İzolasyonu" bölümü.
-- **Design system (karar verildi, henüz kurulum yapılmadı):** shadcn/ui en güçlü aday (host React shell için kaynak-kopyalama modeliyle, bkz. Issue #9). Plugin UI'larına dağıtım ve "sadece design system" kuralının uygulanma şekli artık karara bağlandı — bkz. "4.7 Design System Dağıtımı — Plugin Iframe'lerine Nasıl Ulaşıyor".
+- **Design system (karar verildi; host shell temel kurulumu PR #11'de yapıldı — Base UI primitives + `base-nova` style preset, Tailwind v4):** shadcn/ui en güçlü aday (host React shell için kaynak-kopyalama modeliyle, bkz. Issue #9). Plugin UI'larına dağıtım ve "sadece design system" kuralının uygulanma şekli artık karara bağlandı — bkz. "4.7 Design System Dağıtımı — Plugin Iframe'lerine Nasıl Ulaşıyor". Component seçimi/kullanımı, spacing, a11y kuralları için bkz. `design-guidelines.md` (bu dosya sadece teknik/yapısal kararları tutar, görsel/kullanım kararları orada).
 
 ---
 
