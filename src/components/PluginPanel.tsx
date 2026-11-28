@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Button } from "@/components/ui/button";
 import {
@@ -16,40 +16,11 @@ interface PluginPanelProps {
   manifestPath: string;
 }
 
-/**
- * Stand-in for the real plugin UI route (architecture-notes.md 4.4:
- * `http://127.0.0.1:<port>/plugins/<id>/`, served by axum from the
- * version's `ui/` directory). axum doesn't serve plugin `ui/` bundles yet —
- * out of scope for issue #44 (host-side React shell only) — so this inlines
- * the equivalent sandboxed document as a `data:` URL instead. The
- * `sandbox="allow-scripts"` iframe below and the postMessage contract are
- * identical to the real thing; only the `src` origin differs. Once axum
- * gains that route, swapping `src` to the real URL is the only change
- * needed here.
- */
-const PLUGIN_UI_HTML = `<!doctype html>
-<html>
-  <body style="font-family: sans-serif; margin: 0; padding: 12px;">
-    <button id="call">Call count_vowels("Argoptic plugin panel")</button>
-    <pre id="result" style="white-space: pre-wrap;"></pre>
-    <script>
-      document.getElementById('call').addEventListener('click', function () {
-        var requestId = Math.random().toString(36).slice(2);
-        document.getElementById('result').textContent = 'calling...';
-        window.addEventListener('message', function onMessage(event) {
-          if (!event.data || event.data.requestId !== requestId) return;
-          window.removeEventListener('message', onMessage);
-          var payload = 'result' in event.data ? event.data.result : event.data.error;
-          document.getElementById('result').textContent = JSON.stringify(payload);
-        });
-        window.parent.postMessage(
-          { type: 'call_wasm', requestId: requestId, fn: 'count_vowels', args: 'Argoptic plugin panel' },
-          '*'
-        );
-      });
-    </script>
-  </body>
-</html>`;
+/** Matches the `ServerInfo` struct `get_server_info` (lib.rs) returns. */
+interface ServerInfo {
+  port: number;
+  token: string;
+}
 
 /**
  * Renders one activated plugin's UI in a sandboxed iframe and wires up the
@@ -62,8 +33,13 @@ const PLUGIN_UI_HTML = `<!doctype html>
 export function PluginPanel({ pluginId, manifestPath }: PluginPanelProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [status, setStatus] = useState("inactive");
+  const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
 
   usePluginBridge(pluginId, iframeRef);
+
+  useEffect(() => {
+    invoke<ServerInfo>("get_server_info").then(setServerInfo);
+  }, []);
 
   async function handleActivate() {
     setStatus("activating...");
@@ -82,13 +58,15 @@ export function PluginPanel({ pluginId, manifestPath }: PluginPanelProps) {
         <CardDescription>status: {status}</CardDescription>
       </CardHeader>
       <CardContent>
-        <iframe
-          ref={iframeRef}
-          sandbox="allow-scripts"
-          src={`data:text/html,${encodeURIComponent(PLUGIN_UI_HTML)}`}
-          title={pluginId}
-          className="h-40 w-full rounded-lg border border-input"
-        />
+        {serverInfo && (
+          <iframe
+            ref={iframeRef}
+            sandbox="allow-scripts"
+            src={`http://127.0.0.1:${serverInfo.port}/plugins/${pluginId}/`}
+            title={pluginId}
+            className="h-40 w-full rounded-lg border border-input"
+          />
+        )}
       </CardContent>
       <CardFooter>
         <Button onClick={handleActivate} disabled={status === "active"}>
