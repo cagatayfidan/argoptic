@@ -29,6 +29,16 @@ impl SafeRelativePath {
         if raw.is_empty() {
             return Err("path must not be empty".to_string());
         }
+        // `Path::components()` cannot see a `:` that isn't in drive-prefix
+        // position: on NTFS it marks the start of an Alternate Data Stream
+        // name, which `fs::write`/friends happily create but `read_dir`/
+        // `metadata().len()` never surface (verified against real NTFS,
+        // see issue #23 round-3 review). No legitimate manifest path needs
+        // a colon, so reject it outright rather than trying to special-case
+        // ADS syntax through the `Component` enum.
+        if raw.contains(':') {
+            return Err(format!("path '{raw}' must not contain ':'"));
+        }
         let path = Path::new(raw);
         for component in path.components() {
             match component {
@@ -72,7 +82,10 @@ impl<'de> Deserialize<'de> for SafeRelativePath {
 /// still a `Component::Prefix`, and `PathBuf::push`/`.join()` discards the
 /// entire existing buffer when such a component is pushed — a single
 /// `Component::Normal` is the only shape that is safe to join onto a real
-/// path without that or any other special-casing.
+/// path without that or any other special-casing. On top of that, any `:`
+/// not in drive-prefix position (e.g. `"other-plugin:hidden"`) is rejected
+/// by a literal `contains(':')` check, since `Component`-based parsing
+/// cannot see NTFS Alternate Data Stream syntax at all — see `SafeRelativePath::parse`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathSegment(String);
 
@@ -84,6 +97,14 @@ impl PathSegment {
     fn parse(raw: &str) -> Result<Self, String> {
         if raw.is_empty() {
             return Err("must not be empty".to_string());
+        }
+        // See `SafeRelativePath::parse` — a non-prefix `:` (NTFS ADS
+        // separator) is invisible to `Path::components()` and must be
+        // rejected explicitly.
+        if raw.contains(':') {
+            return Err(format!(
+                "'{raw}' must be a single path segment (no separators, '.', '..', or drive/root prefix)"
+            ));
         }
         let mut components = Path::new(raw).components();
         match (components.next(), components.next()) {
@@ -428,6 +449,59 @@ mod tests {
           "version": "D:",
           "name": "Bare Drive",
           "entry": { "wasm": "module.wasm", "ui": "ui/index.html" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn id_rejects_embedded_colon_ads_separator() {
+        let json = r#"
+        {
+          "id": "real-plugin-id:evilstream",
+          "version": "1.0.0",
+          "name": "ADS",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn version_rejects_embedded_colon_ads_separator() {
+        let json = r#"
+        {
+          "id": "com.example.pod-metrics",
+          "version": "1.0.0:evilstream",
+          "name": "ADS",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn entry_path_rejects_embedded_colon_ads_separator() {
+        let json = r#"
+        {
+          "id": "com.example.pod-metrics",
+          "version": "1.0.0",
+          "name": "ADS",
+          "entry": { "wasm": "module:evil.wasm", "ui": "ui/index.html:evil" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn filesystem_permission_rejects_embedded_colon_ads_separator() {
+        let json = r#"
+        {
+          "id": "com.example.pod-metrics",
+          "version": "1.0.0",
+          "name": "ADS",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" },
+          "permissions": { "filesystem": ["real-plugin-id:evilstream"] }
         }
         "#;
         assert!(serde_json::from_str::<PluginManifest>(json).is_err());
