@@ -8,6 +8,14 @@ import {
   CardDescription,
   CardContent,
 } from "@/components/ui/card";
+import { PluginPanel } from "@/components/PluginPanel";
+
+// Fixture wiring for issue #44's acceptance demo only (not a real plugin
+// discovery mechanism — that's a future issue). `npm run tauri dev` runs
+// the Rust side with `src-tauri/` as its working directory, so this is
+// relative to that.
+const FIXTURE_PLUGIN_ID = "test.host-function-plugin";
+const FIXTURE_MANIFEST_PATH = "tests/fixtures/host-function-plugin/manifest.json";
 
 function App() {
   const [greetMsg, setGreetMsg] = useState("");
@@ -44,6 +52,7 @@ function App() {
           {greetMsg && <p className="mt-3 text-sm">{greetMsg}</p>}
         </CardContent>
       </Card>
+      <PluginPanel pluginId={FIXTURE_PLUGIN_ID} manifestPath={FIXTURE_MANIFEST_PATH} />
     </main>
   );
 }

@@ -483,6 +483,46 @@ pub async fn activate_plugin(
     Ok(plugin_id)
 }
 
+/// Host-side half of the postMessage bridge (architecture-notes.md 4.4/4.5
+/// step 5): the React shell calls this after receiving a
+/// `{type: "call_wasm", fn, requestId, args}` message from a plugin's
+/// sandboxed iframe — the iframe itself never reaches this command, or any
+/// other Tauri/axum entry point, directly. Unwraps the raw `plugin.call`
+/// JSON-RPC envelope (`{"result": ...}` / `{"error": {"message": ...}}`)
+/// into a plain `Result` so the frontend only has one error path to handle
+/// (IPC/timeout/unhealthy failures from `call()` and `plugin.call`-level
+/// errors both surface as `Err(String)`), the same unwrapping
+/// `invoke_host_sync` already does on the `plugin-host` side of this same
+/// envelope shape.
+#[tauri::command]
+pub async fn call_plugin_function(
+    plugin_id: String,
+    function: String,
+    args: Value,
+    manager: tauri::State<'_, Arc<PluginLifecycleManager>>,
+) -> Result<Value, String> {
+    let response = manager
+        .call(&plugin_id, "plugin.call", json!({ "fn": function, "args": args }))
+        .await
+        .map_err(|e| e.to_string())?;
+    unwrap_plugin_call_response(response)
+}
+
+/// Pulled out of `call_plugin_function` so the envelope-unwrapping logic is
+/// unit-testable without a `tauri::State`/running app (mirrors
+/// `invoke_host_sync`'s identical unwrap on the `plugin-host` side of this
+/// same `plugin.call` response shape).
+fn unwrap_plugin_call_response(response: Value) -> Result<Value, String> {
+    if let Some(error) = response.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("plugin call failed");
+        return Err(message.to_string());
+    }
+    Ok(response.get("result").cloned().unwrap_or(Value::Null))
+}
+
 fn plugin_host_exe_path() -> std::io::Result<PathBuf> {
     let mut path = std::env::current_exe()?;
     path.set_file_name(if cfg!(windows) {
@@ -712,6 +752,21 @@ mod tests {
                 "unexpected error: {err}"
             );
         });
+    }
+
+    #[test]
+    fn unwrap_plugin_call_response_returns_result_on_success() {
+        let response = json!({ "result": { "count": 30 }, "id": 1 });
+        let value = unwrap_plugin_call_response(response).expect("success response must unwrap");
+        assert_eq!(value, json!({ "count": 30 }));
+    }
+
+    #[test]
+    fn unwrap_plugin_call_response_surfaces_error_message() {
+        let response = json!({ "error": { "code": -32000, "message": "boom" }, "id": 1 });
+        let err = unwrap_plugin_call_response(response)
+            .expect_err("error response must become an Err, not a Value");
+        assert_eq!(err, "boom");
     }
 
     fn hanging_command() -> Command {
