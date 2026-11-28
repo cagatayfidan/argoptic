@@ -714,6 +714,102 @@ mod tests {
         });
     }
 
+    /// Acceptance test for issue #45: proves `activate()` really runs the
+    /// `plugin-host` binary against a directory produced by
+    /// `plugin_install::install_plugin_into` — not a hand-picked manifest
+    /// directory, the actual `~/.argoptic/plugins/<id>/versions/<version>/`
+    /// shape architecture-notes.md 4.1 specifies (rooted at a throwaway temp
+    /// dir here instead of the real home directory, so this test doesn't
+    /// touch the machine's real `~/.argoptic`).
+    #[test]
+    fn activate_runs_the_real_plugin_host_from_an_installed_package() {
+        tauri::async_runtime::block_on(async {
+            let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/host-function-plugin");
+            let install_root = std::env::temp_dir().join(format!(
+                "argoptic-activate-from-install-test-{}",
+                std::process::id()
+            ));
+
+            let installed = crate::plugin_install::install_plugin_into(&fixture_dir, &install_root)
+                .expect("fixture package should install cleanly");
+
+            let exe = plugin_host_exe_path_for_unit_tests();
+            let mut command = Command::new(exe);
+            command.arg("--plugin-dir").arg(&installed.version_dir);
+
+            let plugin_id = installed.manifest.id.as_str().to_string();
+            let manager = PluginLifecycleManager::new();
+            manager
+                .activate(plugin_id.clone(), command, Arc::new(installed.manifest))
+                .await
+                .expect("activating the installed plugin should succeed");
+
+            let response = manager
+                .call(
+                    &plugin_id,
+                    "plugin.call",
+                    json!({ "fn": "count_vowels", "args": ["hello world"] }),
+                )
+                .await
+                .expect("plugin.call should round-trip through the installed plugin-host");
+
+            // `hello_world` is allowlisted in the fixture manifest but has no
+            // real implementation in `invoke_host_function` yet, so this
+            // call is expected to fail — the point isn't a successful
+            // business result, it's that extism's own wasm-trap error
+            // message names `count_vowels` (the fixture's exported
+            // function) and the compiled `.wasm` file itself. That text can
+            // only appear here if the whole chain genuinely ran:
+            // `plugin-host` spawned against `installed.version_dir`, extism
+            // loading `module.wasm` from that exact installed directory and
+            // actually executing it, and the `host.invoke` IPC round-trip
+            // reaching this process's permission check.
+            let message = response["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("count_vowels"),
+                "expected the real plugin-host's wasm execution error to name the fixture's \
+                 'count_vowels' export, got: {response}"
+            );
+
+            std::fs::remove_dir_all(&install_root).ok();
+        });
+    }
+
+    /// `plugin_host_exe_path()` (sibling of `current_exe()`) is right for the
+    /// real app binary, but this unit-test binary's own directory varies by
+    /// build setup (observed here under `target/debug/build/argoptic/<hash>/out/`,
+    /// not the more typical `target/debug/deps/`) — not a fixed number of
+    /// levels below `plugin-host.exe`'s `target/<profile>/`.
+    /// `CARGO_BIN_EXE_<name>` (what `tests/plugin_host_integration.rs` uses)
+    /// isn't an option either — Cargo only defines that env var at compile
+    /// time for integration test targets, not for a lib's own `#[cfg(test)]`
+    /// unit tests. So walk up from the test binary's own directory until an
+    /// ancestor actually contains `plugin-host.exe` — true in exactly one
+    /// shared ancestor regardless of how many levels down the test binary
+    /// itself landed.
+    fn plugin_host_exe_path_for_unit_tests() -> PathBuf {
+        let exe_name = if cfg!(windows) {
+            "plugin-host.exe"
+        } else {
+            "plugin-host"
+        };
+        let mut dir =
+            std::env::current_exe().expect("current_exe() should resolve in a test binary");
+        dir.pop(); // strip the test binary's own file name
+        loop {
+            let candidate = dir.join(exe_name);
+            if candidate.exists() {
+                return candidate;
+            }
+            if !dir.pop() {
+                panic!(
+                    "could not locate {exe_name} by walking up from the test binary's directory"
+                );
+            }
+        }
+    }
+
     fn hanging_command() -> Command {
         if cfg!(windows) {
             let mut cmd = Command::new("cmd");

@@ -1,0 +1,332 @@
+//! Plugin install: copies a plugin package (manifest.json + module.wasm +
+//! optional `ui/`/`assets/`) into the on-disk layout architecture-notes.md
+//! section 4.1 specifies, under `~/.argoptic/`.
+//!
+//! Like `plugin_lifecycle`, this is a main-process-only policy module — it is
+//! never needed by the less-trusted `plugin-host` binary, so it stays
+//! private to this crate (see the `mod` visibility note in `lib.rs`).
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::manifest::{self, ManifestError, PluginManifest};
+
+#[derive(Debug)]
+pub enum InstallError {
+    /// No home directory could be resolved for the current user/OS —
+    /// nothing to join `.argoptic` onto (architecture-notes.md 4.1's layout
+    /// is rooted at `~`).
+    HomeDirUnavailable,
+    Manifest(ManifestError),
+    /// `plugins/<id>/versions/<version>/` already exists. Refuses to
+    /// silently overwrite an already-installed version (CODING_STANDARDS.md
+    /// #4, fail-safe default) — architecture-notes.md 4.1's whole point is
+    /// that an existing version stays on disk, untouched, until a rollback
+    /// or explicit reinstall decides otherwise.
+    VersionAlreadyInstalled { id: String, version: String },
+    Io(io::Error),
+}
+
+impl fmt::Display for InstallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InstallError::HomeDirUnavailable => {
+                write!(f, "could not resolve the current user's home directory")
+            }
+            InstallError::Manifest(e) => write!(f, "invalid plugin package: {e}"),
+            InstallError::VersionAlreadyInstalled { id, version } => write!(
+                f,
+                "plugin '{id}' version '{version}' is already installed"
+            ),
+            InstallError::Io(e) => write!(f, "install failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for InstallError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            InstallError::Manifest(e) => Some(e),
+            InstallError::Io(e) => Some(e),
+            InstallError::HomeDirUnavailable | InstallError::VersionAlreadyInstalled { .. } => {
+                None
+            }
+        }
+    }
+}
+
+impl From<ManifestError> for InstallError {
+    fn from(e: ManifestError) -> Self {
+        InstallError::Manifest(e)
+    }
+}
+
+impl From<io::Error> for InstallError {
+    fn from(e: io::Error) -> Self {
+        InstallError::Io(e)
+    }
+}
+
+/// The result of a successful install: the validated manifest plus the two
+/// directories architecture-notes.md 4.1 says must exist afterwards.
+#[derive(Debug)]
+pub struct InstalledPlugin {
+    pub manifest: PluginManifest,
+    /// `~/.argoptic/plugins/<id>/versions/<version>/` — this specific
+    /// version's files.
+    pub version_dir: PathBuf,
+    /// `~/.argoptic/plugin-data/<id>/` — the plugin's own persistent storage
+    /// namespace, independent of version, created but never populated here.
+    pub plugin_data_dir: PathBuf,
+}
+
+/// Installs the plugin package at `package_dir` (must contain
+/// `manifest.json`, the wasm module, and optionally `ui/`) into
+/// `~/.argoptic/plugins/<manifest.id>/versions/<manifest.version>/`
+/// (architecture-notes.md 4.1), then points `active` at it.
+pub fn install_plugin(package_dir: &Path) -> Result<InstalledPlugin, InstallError> {
+    install_plugin_into(package_dir, &argoptic_root()?)
+}
+
+/// `~/.argoptic`.
+fn argoptic_root() -> Result<PathBuf, InstallError> {
+    dirs::home_dir()
+        .map(|home| home.join(".argoptic"))
+        .ok_or(InstallError::HomeDirUnavailable)
+}
+
+/// Same as `install_plugin`, but takes the `~/.argoptic`-equivalent root
+/// explicitly instead of resolving the real home directory. `install_plugin`
+/// is the real entry point; this is what lets tests (here and in
+/// `plugin_lifecycle`'s own test suite) install into a throwaway temp
+/// directory instead of writing into the actual developer/CI machine's home
+/// directory.
+pub(crate) fn install_plugin_into(
+    package_dir: &Path,
+    root: &Path,
+) -> Result<InstalledPlugin, InstallError> {
+    // Validate the manifest *before* touching disk under `root` at all
+    // (CODING_STANDARDS.md #4) — an invalid package must never leave
+    // anything behind in the real plugin tree.
+    let manifest = manifest::load_manifest(&package_dir.join("manifest.json"))?;
+    let id = manifest.id.as_str().to_string();
+    let version = manifest.version.as_str().to_string();
+
+    let plugin_root = root.join("plugins").join(&id);
+    let version_dir = plugin_root.join("versions").join(&version);
+    if version_dir.exists() {
+        return Err(InstallError::VersionAlreadyInstalled { id, version });
+    }
+
+    fs::create_dir_all(&version_dir)?;
+    copy_dir_contents(package_dir, &version_dir)?;
+
+    // Independent of the version directory, created once so it exists
+    // before the plugin ever runs — but never populated here. It's the
+    // plugin's own persistent storage namespace (architecture-notes.md 4.1);
+    // install only reserves it, the plugin itself writes to it later via
+    // storage host-functions.
+    let plugin_data_dir = root.join("plugin-data").join(&id);
+    fs::create_dir_all(&plugin_data_dir)?;
+
+    write_active_pointer(&plugin_root, &version)?;
+
+    Ok(InstalledPlugin {
+        manifest,
+        version_dir,
+        plugin_data_dir,
+    })
+}
+
+/// `active` pointer: architecture-notes.md 4.1 calls for a symlink, or,
+/// failing that, a config field recording the active version. A real
+/// symlink needs an elevated privilege to create on Windows
+/// (`SeCreateSymbolicLinkPrivilege`, not held by a normal desktop-app
+/// process by default) just to track which version is active — so this uses
+/// the simpler, platform-independent fallback the architecture notes already
+/// name: a plain text pointer file holding the active version string.
+fn write_active_pointer(plugin_root: &Path, version: &str) -> io::Result<()> {
+    fs::write(plugin_root.join("active"), version)
+}
+
+/// Reads the `active` pointer written by `write_active_pointer`. `pub(crate)`
+/// rather than fully public — nothing outside this crate needs to resolve a
+/// plugin's active version yet (no real activation-by-id command exists),
+/// this exists so the pointer-writing half of install can actually be
+/// tested/verified rather than being write-only.
+pub(crate) fn read_active_version(root: &Path, plugin_id: &str) -> Result<String, InstallError> {
+    let content = fs::read_to_string(root.join("plugins").join(plugin_id).join("active"))?;
+    Ok(content.trim().to_string())
+}
+
+/// Recursively copies every entry under `src` into `dest` (which must
+/// already exist). Rejects symlinks outright rather than following or
+/// literally recreating them — architecture-notes.md 5.3 already bans
+/// symlinks inside a published package; refusing them here too means the
+/// install step itself never has to reason about a plugin's on-disk files
+/// resolving outside its own version directory (defense in depth,
+/// CODING_STANDARDS.md #5).
+fn copy_dir_contents(src: &Path, dest: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let dest_path = dest.join(entry.file_name());
+        if file_type.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "package contains a symlink at '{}', which is not allowed",
+                    entry.path().display()
+                ),
+            ));
+        } else if file_type.is_dir() {
+            fs::create_dir_all(&dest_path)?;
+            copy_dir_contents(&entry.path(), &dest_path)?;
+        } else {
+            fs::copy(entry.path(), &dest_path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Creates and returns a fresh, uniquely-named directory under the OS
+    /// temp dir — used both as a synthetic package source and as an
+    /// `argoptic_root()` stand-in, so these tests never touch the real
+    /// `~/.argoptic` on the machine running them.
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "argoptic-install-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_fixture_package(dir: &Path, id: &str, version: &str) {
+        fs::write(
+            dir.join("manifest.json"),
+            format!(
+                r#"{{"id":"{id}","version":"{version}","name":"Test","entry":{{"wasm":"module.wasm","ui":"ui/index.html"}}}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("module.wasm"), b"fake-wasm-bytes").unwrap();
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::write(dir.join("ui").join("index.html"), b"<html></html>").unwrap();
+    }
+
+    #[test]
+    fn installs_valid_package_into_version_dir() {
+        let package = unique_temp_dir("pkg-valid");
+        write_fixture_package(&package, "com.example.install-test", "1.0.0");
+        let root = unique_temp_dir("root-valid");
+
+        let installed =
+            install_plugin_into(&package, &root).expect("valid package should install");
+
+        assert_eq!(installed.manifest.id.as_str(), "com.example.install-test");
+        assert!(installed.version_dir.join("manifest.json").exists());
+        assert!(installed.version_dir.join("module.wasm").exists());
+        assert!(installed.version_dir.join("ui").join("index.html").exists());
+        assert!(
+            installed.plugin_data_dir.exists(),
+            "plugin-data/<id>/ must be created at install time"
+        );
+        assert_eq!(
+            fs::read_dir(&installed.plugin_data_dir).unwrap().count(),
+            0,
+            "plugin-data/<id>/ must be created empty — install never writes the plugin's own storage"
+        );
+
+        let active = read_active_version(&root, "com.example.install-test").unwrap();
+        assert_eq!(active, "1.0.0");
+
+        fs::remove_dir_all(&package).ok();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn two_versions_of_same_plugin_coexist_side_by_side() {
+        let root = unique_temp_dir("root-coexist");
+
+        let package_v1 = unique_temp_dir("pkg-v1");
+        write_fixture_package(&package_v1, "com.example.coexist", "1.0.0");
+        let installed_v1 =
+            install_plugin_into(&package_v1, &root).expect("v1 install should succeed");
+
+        let package_v2 = unique_temp_dir("pkg-v2");
+        write_fixture_package(&package_v2, "com.example.coexist", "2.0.0");
+        let installed_v2 =
+            install_plugin_into(&package_v2, &root).expect("v2 install should succeed");
+
+        assert!(
+            installed_v1.version_dir.exists(),
+            "installing v2 must not remove v1 — side-by-side versions enable rollback"
+        );
+        assert!(installed_v2.version_dir.exists());
+        assert_ne!(installed_v1.version_dir, installed_v2.version_dir);
+
+        let active = read_active_version(&root, "com.example.coexist").unwrap();
+        assert_eq!(
+            active, "2.0.0",
+            "the most recently installed version becomes active"
+        );
+
+        fs::remove_dir_all(&package_v1).ok();
+        fs::remove_dir_all(&package_v2).ok();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn invalid_manifest_is_rejected_and_nothing_is_installed() {
+        let package = unique_temp_dir("pkg-invalid");
+        // Missing the required `id` field.
+        fs::write(
+            package.join("manifest.json"),
+            r#"{"version":"1.0.0","name":"Bad","entry":{"wasm":"module.wasm","ui":"ui/index.html"}}"#,
+        )
+        .unwrap();
+        fs::write(package.join("module.wasm"), b"fake").unwrap();
+        let root = unique_temp_dir("root-invalid");
+
+        let result = install_plugin_into(&package, &root);
+        assert!(
+            matches!(result, Err(InstallError::Manifest(_))),
+            "expected a Manifest error, got {result:?}"
+        );
+        assert!(
+            !root.join("plugins").exists(),
+            "an invalid manifest must not create any plugin directory"
+        );
+
+        fs::remove_dir_all(&package).ok();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn reinstalling_the_same_version_is_rejected() {
+        let package = unique_temp_dir("pkg-dup");
+        write_fixture_package(&package, "com.example.dup", "1.0.0");
+        let root = unique_temp_dir("root-dup");
+
+        install_plugin_into(&package, &root).expect("first install should succeed");
+        let result = install_plugin_into(&package, &root);
+        assert!(
+            matches!(result, Err(InstallError::VersionAlreadyInstalled { .. })),
+            "expected VersionAlreadyInstalled, got {result:?}"
+        );
+
+        fs::remove_dir_all(&package).ok();
+        fs::remove_dir_all(&root).ok();
+    }
+}

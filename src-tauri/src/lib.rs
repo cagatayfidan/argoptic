@@ -5,6 +5,7 @@
 // #9/#10). `plugin_lifecycle` stays private: its contents are the main
 // process's own policy decisions, which `plugin-host` must never reach into.
 pub mod manifest;
+mod plugin_install;
 mod plugin_lifecycle;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
