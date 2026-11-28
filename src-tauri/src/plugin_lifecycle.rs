@@ -34,6 +34,16 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// indefinitely (defense in depth, CODING_STANDARDS.md #5).
 const HOST_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Upper bound on how many bytes of a `host_fetch` response body the main
+/// (trusted) process will buffer. Without this, an allowed host returning an
+/// arbitrarily large body — nothing in `allowed_hosts` implies anything about
+/// response size — could OOM the main process via `.text()`, which buffers
+/// the whole body unconditionally. 10 MiB matches the CI package-size
+/// ceiling already used for a plugin's own `ui/` bundle
+/// (architecture-notes.md 5.3), a reasonable order of magnitude for a
+/// plugin-to-API response and comfortably larger than typical JSON payloads.
+const MAX_HOST_FETCH_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
 #[derive(Debug)]
 pub enum LifecycleError {
     SpawnFailed(std::io::Error),
@@ -95,12 +105,21 @@ impl PluginLifecycleManager {
     /// Spawns `command` as the `plugin-host` child for `plugin_id` and wires
     /// up the stdio JSON-RPC reader task. `command`'s stdio is always
     /// overridden to piped here — the caller only chooses the program/args.
+    ///
+    /// If `plugin_id` already has an active handle, it is killed and waited
+    /// on *before* the new process is spawned — `tokio::process::Child`
+    /// doesn't kill-on-drop, so simply overwriting the map entry would leak
+    /// the old child as an orphan nothing can reach again, including
+    /// `shutdown_all()` (architecture-notes.md 4.3's "orphan process kalmaz"
+    /// guarantee).
     pub async fn activate(
         &self,
         plugin_id: String,
         mut command: Command,
         manifest: Arc<PluginManifest>,
     ) -> Result<(), LifecycleError> {
+        self.kill_handle(&plugin_id).await;
+
         command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -207,14 +226,26 @@ impl PluginLifecycleManager {
         }
     }
 
+    /// Removes and terminates `plugin_id`'s handle, if one exists, waiting
+    /// for the child to actually exit before returning. No-op if there is no
+    /// active handle for `plugin_id`. The lock is released before the
+    /// `wait()` so a slow-to-exit child for one plugin never blocks
+    /// activation/lookup of other plugins.
+    async fn kill_handle(&self, plugin_id: &str) {
+        let removed = self.handles.lock().await.remove(plugin_id);
+        if let Some(mut handle) = removed {
+            let _ = handle.child.start_kill();
+            let _ = handle.child.wait().await;
+        }
+    }
+
     /// Terminates every active plugin-host child. Called on app shutdown so
     /// no orphan processes survive (architecture-notes.md 4.3).
     pub async fn shutdown_all(&self) {
-        let mut handles = self.handles.lock().await;
-        for handle in handles.values_mut() {
-            let _ = handle.child.start_kill();
+        let plugin_ids: Vec<String> = self.handles.lock().await.keys().cloned().collect();
+        for plugin_id in plugin_ids {
+            self.kill_handle(&plugin_id).await;
         }
-        handles.clear();
     }
 }
 
@@ -377,16 +408,33 @@ async fn host_fetch(manifest: &PluginManifest, http: &reqwest::Client, args: &Va
         return Err(format!("host '{host}' is not in allowed_hosts"));
     }
 
-    let response = http
+    let mut response = http
         .get(url)
         .send()
         .await
         .map_err(|e| format!("request failed: {e}"))?;
     let status = response.status().as_u16();
-    let body = response
-        .text()
+
+    // Read chunk-by-chunk instead of `.text()`/`.bytes()`, which buffer the
+    // entire body before this function ever sees it — that would let an
+    // allowed host OOM the main process regardless of this limit. Bailing
+    // out mid-stream (dropping `response`) also stops the transfer instead
+    // of reading the rest of an oversized body just to discard it.
+    let mut body_bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| format!("failed to read response body: {e}"))?;
+        .map_err(|e| format!("failed to read response body: {e}"))?
+    {
+        if body_bytes.len() + chunk.len() > MAX_HOST_FETCH_RESPONSE_BYTES {
+            return Err(format!(
+                "response body exceeds the {MAX_HOST_FETCH_RESPONSE_BYTES}-byte host_fetch limit"
+            ));
+        }
+        body_bytes.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8(body_bytes)
+        .map_err(|e| format!("response body is not valid UTF-8: {e}"))?;
     Ok(json!({ "status": status, "body": body }))
 }
 
@@ -537,6 +585,116 @@ mod tests {
                 .expect("allowed host_fetch should succeed");
             assert_eq!(result["status"], 200);
             assert_eq!(result["body"], "hello");
+        });
+    }
+
+    /// Shells out to a platform process-listing tool rather than pulling in
+    /// a crate — this is test-only, and mirrors `hanging_command()` below
+    /// already shelling out for its dummy child.
+    fn pid_is_running(pid: u32) -> bool {
+        if cfg!(windows) {
+            let output = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .output()
+                .expect("tasklist should run");
+            String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+        } else {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        }
+    }
+
+    #[test]
+    fn activate_kills_previous_handle_for_same_plugin_id() {
+        tauri::async_runtime::block_on(async {
+            let manager = PluginLifecycleManager::new();
+            let manifest = Arc::new(manifest_with(false, &[], &[]));
+
+            manager
+                .activate("dup-plugin".to_string(), hanging_command(), manifest.clone())
+                .await
+                .expect("first activation should succeed");
+
+            let old_pid = {
+                let handles = manager.handles.lock().await;
+                handles
+                    .get("dup-plugin")
+                    .unwrap()
+                    .child
+                    .id()
+                    .expect("child should still have a pid right after spawn")
+            };
+            assert!(
+                pid_is_running(old_pid),
+                "sanity check: first child should be alive right after spawn"
+            );
+
+            manager
+                .activate("dup-plugin".to_string(), hanging_command(), manifest)
+                .await
+                .expect("re-activating the same plugin id should succeed");
+
+            assert!(
+                !pid_is_running(old_pid),
+                "old plugin-host process (pid {old_pid}) must be killed, not orphaned, \
+                 when the same plugin id is re-activated"
+            );
+
+            let handles = manager.handles.lock().await;
+            assert_eq!(
+                handles.len(),
+                1,
+                "re-activating the same plugin id must not leave two handles behind"
+            );
+        });
+    }
+
+    #[test]
+    fn host_fetch_rejects_oversized_response_body() {
+        tauri::async_runtime::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test listener");
+            let addr = listener.local_addr().unwrap();
+            let oversized_len = MAX_HOST_FETCH_RESPONSE_BYTES + 4096;
+            tokio::spawn(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    if socket.write_all(header.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let chunk = vec![b'a'; 64 * 1024];
+                    let mut remaining = oversized_len;
+                    while remaining > 0 {
+                        let n = remaining.min(chunk.len());
+                        if socket.write_all(&chunk[..n]).await.is_err() {
+                            // The client (correctly) hung up once it saw the
+                            // body exceed the limit — not a test failure.
+                            break;
+                        }
+                        remaining -= n;
+                    }
+                }
+            });
+
+            let manifest = manifest_with(true, &["127.0.0.1"], &["host_fetch"]);
+            let http = reqwest::Client::new();
+            let url = format!("http://{addr}/");
+            let args = json!({ "url": url });
+            let err = invoke_host_function(&manifest, &http, "host_fetch", &args)
+                .await
+                .expect_err("oversized response body must be rejected");
+            assert!(
+                err.contains("exceeds") && err.contains("host_fetch limit"),
+                "unexpected error: {err}"
+            );
         });
     }
 
