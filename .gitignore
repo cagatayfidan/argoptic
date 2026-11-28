@@ -12,6 +12,9 @@ dist
 dist-ssr
 *.local
 
+# Agent tool worktree isolation bookkeeping
+.claude/worktrees/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

@@ -4,7 +4,7 @@
 - **Frontend:** React
 - **Embedded server:** axum, en baştan kurulacak (log/metrik streaming, subprocess plugin'ler ve dış HTTP erişimi için WebSocket/HTTP esnekliği hedefleniyor)
 - **Plugin isolation:** Wasm, sandbox'lı veri/iş mantığı için (host capability-based erişim verir); UI render için JS/iframe katmanı ayrı tutulacak — Wasm DOM'a erişemez. Çalışma zamanı izolasyonu **out-of-process** (ayrı plugin-host process'i) olacak — detay için bkz. "4.3 Wasm Çalışma Zamanı İzolasyonu" bölümü.
-- **Design system (karar verildi, henüz kurulum yapılmadı):** shadcn/ui en güçlü aday. Plugin geliştiricileri UI'larını yalnızca bu paylaşılan design system ile kurabilecek — amaç görsel tutarlılık ve plugin UI'larının keyfi/rastgele HTML-CSS yerine kontrollü bir component setiyle sınırlanması. Henüz açık: paylaşılan component bundle'ının plugin iframe'ine nasıl sunulacağı (axum üzerinden statik bundle mı, npm paketi olarak mı dağıtılacak) ve bunun "sadece design system kullanılabilir" kuralının teknik olarak mı yoksa review/convention ile mi uygulanacağı — bu kısım henüz tasarlanmadı.
+- **Design system (karar verildi; host shell temel kurulumu PR #11'de yapıldı — Base UI primitives + `base-nova` style preset, Tailwind v4):** shadcn/ui en güçlü aday (host React shell için kaynak-kopyalama modeliyle, bkz. Issue #9). Plugin UI'larına dağıtım ve "sadece design system" kuralının uygulanma şekli artık karara bağlandı — bkz. "4.7 Design System Dağıtımı — Plugin Iframe'lerine Nasıl Ulaşıyor". Component seçimi/kullanımı, spacing, a11y kuralları için bkz. `design-guidelines.md` (bu dosya sadece teknik/yapısal kararları tutar, görsel/kullanım kararları orada).
 
 ---
 
@@ -166,6 +166,39 @@ Wasm'ın kendi memory-safety sandbox'ı yeterli görülmedi — **her plugin ken
 - **axum endpoint auth:** Plugin UI route'ları (`/plugins/*`) için per-launch random token gerekmez (statik dosya servisi, salt okunur) ama plugin'in çağırabileceği API route'ları (`/api/*`) her istekte per-launch token header'ı ister — iframe bu token'ı postMessage üzerinden host'tan alır, doğrudan URL'e gömülmez (log/history leak riskini azaltır).
 - **Plugin'ler arası izolasyon:** Her plugin kendi `plugin-data/<plugin-id>/` namespace'ine ve kendi plugin-host process'ine sahiptir (ayrı OS process = ayrı adres alanı); host-function implementasyonları her çağrıda çağıran plugin-id'yi bilir ve storage erişimini o id'ye kilitler — bir plugin başka bir plugin'in verisini sorgulayamaz, hatta aynı makinede çalışırken birbirinin process belleğini bile göremez.
 - **Crash/hang recovery (process seviyesinde):** plugin-host process'i çökerse (OS tarafından raporlanan exit code) veya IPC watchdog timeout'u tetiklenirse, ana process sadece o child'ı kill edip "degraded" işaretler, UI'da hata gösterir; ana uygulama ve diğer plugin'lerin process'leri bundan tamamen izoledir — kesintisiz çalışır durumda kalır. Wasm seviyesindeki extism epoch-timeout bu sürecin ilk/iç savunma hattı, process watchdog ise dış/son hat.
+
+### 4.7 Design System Dağıtımı — Plugin Iframe'lerine Nasıl Ulaşıyor (karar)
+
+**Bağlam:** Bu bölüm, "Design system" karar özetinde açık bırakılan iki soruyu kapatır: (a) paylaşılan component bundle'ı plugin iframe'ine nasıl ulaşıyor, (b) "sadece design system kullanılabilir" kuralı teknik olarak mı yoksa convention ile mi uygulanıyor. Section 4.4'teki sandbox modeli (no `allow-same-origin`, `script-src 'self'`, `connect-src 'self'`) ve "plugin UI'ı keyfi HTML/JS/framework seçebilir" kararı (declarative-only model bilerek reddedildi, yaratıcılığı kısıtlamamak için) buradaki her iki kararın da sınırlarını çiziyor.
+
+**(a) Dağıtım mekanizması — karar: axum üzerinden statik, framework-agnostic Web Components bundle'ı. npm paketi DEĞİL.**
+
+- Yeni paket: repo köküne `design-system/` — shadcn/ui'nin ürettiği component'ler (aynı Tailwind token/tema seti, Issue #9'daki host-shell kurulumuyla görsel olarak aynı dil) burada **Lit (ya da sade Custom Elements) + Tailwind** ile framework-agnostic bir hedefe derlenir. Çıktı: `design-system/dist/bundle.js`, `design-system/dist/bundle.css`.
+- axum, bu çıktıyı sabit bir route'tan statik servis eder: `GET http://127.0.0.1:<port>/design-system/v1/bundle.js` ve `.../v1/bundle.css`. Versiyon path'e gömülü (`v1`); breaking bir component API değişikliği gerektiğinde `v2` eklenir, `v1` donmuş halde bir süre daha servis edilmeye devam eder — yayınlanmış plugin'ler aniden kırılmaz, ama `v1`'e yeni component eklenmez (sadece kritik fix).
+- Plugin yazarı kendi `ui/index.html`'inde şöyle referans verir:
+  ```html
+  <link rel="stylesheet" href="/design-system/v1/bundle.css">
+  <script type="module" src="/design-system/v1/bundle.js"></script>
+  <!-- kullanım: <arg-button variant="primary">Kaydet</arg-button> -->
+  ```
+  Bu istek plugin'in kendi origin'inden (`http://127.0.0.1:<port>/plugins/<id>/`) aynı host:port'a gittiği için **`'self'` kapsamında** — Section 4.4'teki CSP (`script-src 'self'`, `connect-src 'self'`) hiç gevşetilmiyor, yeni bir exception gerekmiyor.
+- **Neden npm paketi değil:** shadcn/ui'nin kendi modeli zaten "CLI ile kaynağı projene kopyala", derlenmiş bir npm component paketi dağıtmıyor. Bunu plugin yazarlarına da dayatmak her plugin'in kendi build'inde Tailwind+Radix+React kurup derlemesini şart koşardı — framework seçimini React'e kilitler (Vue/Svelte/vanilla plugin yazarı dışarıda kalır) ve Section 5.3'teki CI denetiminde her plugin'in vendored kopyasının host'un orijinaliyle *aynı* olup olmadığını doğrulamak hash karşılaştırmasından çok daha karmaşık bir "kaynak eşitliği" kontrolü gerektirirdi. Tek host-servis edilen, framework-agnostic bundle "en küçük mimari" ilkesine daha uygun: tek derleme noktası, tek versiyon kaynağı, plugin tarafında sıfır ek build-toolchain zorunluluğu, herhangi bir JS stack'inden `<script>` ile kullanılabilir.
+- Bu paket, host React uygulamasının kendi shadcn/ui kurulumundan (Issue #9 — React component kaynağı, doğrudan JSX import) **ayrı bir derleme hedefidir**; aynı tasarım token'larını paylaşır ama plugin'lerin tükettiği somut artifact derlenmiş Web Components'tir, React kaynak kodu değil.
+
+**(b) "Sadece design system" kuralının uygulanması — karar: teknik DEĞİL, convention + CI soft-flag (review-gated).**
+
+- CSP yalnızca script/style'ın *nereden* yüklendiğini kısıtlayabilir (`'self'` dışına çıkamaz) — ama `'self'` zaten plugin'in kendi `ui/` dizinindeki her dosyayı da kapsıyor. Yani plugin yazarı kendi CSS/JS dosyasını `'self'` altında serbestçe yazıp design-system'i hiç kullanmadan tamamen özel bir arayüz üretebilir; bunu CSP ile engellemek `style-src`/`script-src`'i plugin'in kendi dosyalarına da kapatmak demektir — ki bu "keyfi HTML/JS'e izin" kararını geçersiz kılıp declarative-only modele geri döner. Dolayısıyla **teknik zorlama, Section 4.4'ün temel önermesiyle (keyfi UI özgürlüğü) doğrudan çelişir** — bu nedenle seçilmedi.
+- Bunun yerine Section 5.3'teki CI kontrol listesinin "iframe escape" kategorisine yeni bir **soft-flag** eklenir (hard-fail değil, insan review'i tetikler):
+  - Statik tarama: `ui/` bundle'ında inline `style="..."` attribute kullanımı, `<style>` tag içinde design-system'in tanımlı custom-property/sınıf setinde olmayan ham hex/rgb renk literalleri, ve `design-system/v{N}/bundle.js`'in hiç import edilmemiş olması flag'lenir.
+  - Hard-fail değil çünkü statik olarak "görsel tutarsızlık kötü niyetli mi yoksa meşru özel görselleştirme (ör. chart/canvas tabanlı özel widget)" ayırt edilemez — bu tür kullanım zaten "keyfi HTML/JS" kararının asıl motivasyonuydu.
+  - Marketplace review sürecinde bu flag'ler insan reviewer'a görünür, değişiklik istenebilir ama registry publish'i API seviyesinde bloklamaz.
+- **Kabul edilen risk:** Bir plugin yazarı isterse tamamen design-system dışı bir UI üretebilir; review bunu yakalayabilir ama garanti edilmiş bir teknik engel yok. Bu, "plugin geliştiricisinin yaratıcılığını kısıtlama" tercihiyle bilinçli bir trade-off — tutarlılık burada "nice to have" review kriteri, "hard güvenlik sınırı" değil. Section 4'teki güvenlik sınırları (sandbox/CSP/process izolasyonu) bu kararla hiçbir şekilde değişmiyor/gevşemiyor.
+
+**Etkilenen modüller (implementasyon değil, kapsam notu):**
+- Yeni paket: `design-system/` (Lit/Custom-Elements + Tailwind derleme hedefi; Issue #9'daki shadcn/ui kaynağıyla aynı tema token'larını kullanır).
+- axum: `/plugins/*` route'una paralel, ayrı bir `/design-system/v1/*` statik route (CSP header'ı `/plugins/*` ile aynı kalır, değişmez).
+- Section 5.3 CI kontrol listesine yeni soft-flag kuralı (`plugin-gate-action` güncellemesi) — ayrı `area:sdk` issue.
+- `design-system-engineer` agent'ının sorumluluğu (CLAUDE.md): bu paketin kurulması, axum route wiring'i, component listesi dokümantasyonu.
 
 ---
 

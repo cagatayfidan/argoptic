@@ -73,8 +73,10 @@ Session-local Task sistemi (yukarıdaki lifecycle) tek konuşma içinde geçerli
 
 ## Branching (zorunlu — her iş kendi branch'inde)
 
+**Worktree izolasyonu (zorunlu, 2026-11-28'de eklendi — bkz. BLOCKERS.md):** Birden fazla branch'e dokunan agent paralel dispatch edilecekse, HER BİRİ Agent tool'un `isolation: "worktree"` parametresiyle çağrılır. Paylaşılan `C:\Users\PC\dev\tauri_lens` dizininde asla iki implementer agent aynı anda `git checkout` yapmaz — bu veri karışmasına/kaybına yol açıyor (gerçekleşmiş bir olay, BLOCKERS.md'de kayıtlı). Salt-review agent'lar (security, ui-designer, architect review modunda) `gh pr diff <N>` ile çalıştığı için worktree'ye ihtiyaç duymaz, paylaşılan dizinde sorun yaratmaz.
+
 1. Bir implementasyon issue'su (#N) dispatch edilmeden önce `master`'dan `issue-<N>-<kısa-slug>` branch'i oluşturulur (örn. `issue-5-embed-axum-server`).
-2. İmplementer agent SADECE bu branch üzerinde çalışır — doğrudan `master`'a commit atılmaz.
+2. İmplementer agent, `isolation: "worktree"` ile dispatch edilir ve SADECE bu branch üzerinde çalışır — doğrudan `master`'a commit atılmaz.
 3. İş bitince bu branch'ten `master`'a PR açılır (`gh pr create`), body'de `Closes #N`.
 4. Review sub-issue'u artık PR diff'i üzerinden değerlendirilir (reviewer `gh pr diff <PR>` kullanır) — sign-off modeli aynı (ayrı review sub-issue'u, `metadata`/label/comment ile verdict), ama inceleme konusu somut bir diff oldu.
 5. `review:approved` + sub-issue kapanınca PR merge edilir (`gh pr merge --squash`), issue `Closes #N` sayesinde otomatik kapanır.
