@@ -10,6 +10,7 @@ mod plugin_lifecycle;
 mod plugin_ui;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::{
@@ -64,6 +65,24 @@ fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
 }
 
+/// Installs the plugin package at `package_dir` into `~/.argoptic/plugins/`
+/// (architecture-notes.md 4.1), via `plugin_install::install_plugin`. Every
+/// call shares the same `Arc<plugin_install::InstallLock>` managed state, so
+/// concurrent `install_plugin` invocations are serialized into a single
+/// critical section rather than racing on the same case-insensitive id check
+/// (see `InstallLock`'s own doc comment, and the 2026-11-29 BLOCKERS.md entry
+/// on PR #49 this closes).
+#[tauri::command]
+async fn install_plugin(
+    package_dir: String,
+    lock: tauri::State<'_, Arc<plugin_install::InstallLock>>,
+) -> Result<plugin_install::InstalledPluginInfo, String> {
+    lock.install(Path::new(&package_dir))
+        .await
+        .map(Into::into)
+        .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -71,10 +90,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             get_server_info,
+            install_plugin,
             plugin_lifecycle::activate_plugin,
             plugin_lifecycle::call_plugin_function
         ])
         .manage(Arc::new(plugin_lifecycle::PluginLifecycleManager::new()))
+        .manage(Arc::new(plugin_install::InstallLock::new()))
         .setup(|app| {
             // Bind synchronously (std socket) so the OS-assigned port is
             // known before `setup` returns; the async server loop is then

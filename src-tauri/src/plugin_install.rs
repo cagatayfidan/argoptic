@@ -11,6 +11,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
+use tokio::sync::Mutex;
+
 use crate::manifest::{self, ManifestError, PathSegment, PluginManifest};
 
 #[derive(Debug)]
@@ -119,6 +122,84 @@ pub struct InstalledPlugin {
     /// `~/.argoptic/plugin-data/<id>/` — the plugin's own persistent storage
     /// namespace, independent of version, created but never populated here.
     pub plugin_data_dir: PathBuf,
+}
+
+/// Serializable summary of a successful install, returned to the frontend by
+/// the `install_plugin` Tauri command. `InstalledPlugin` itself can't cross
+/// the IPC boundary directly — `PluginManifest` only derives `Deserialize`
+/// (it's parsed *from* trusted-process-authored JSON, never serialized back
+/// out, CODING_STANDARDS.md #9) — so this pulls out just the fields the
+/// frontend actually needs to know about the result.
+#[derive(Debug, Clone, Serialize)]
+pub struct InstalledPluginInfo {
+    pub id: String,
+    pub version: String,
+    pub version_dir: PathBuf,
+    pub plugin_data_dir: PathBuf,
+}
+
+impl From<InstalledPlugin> for InstalledPluginInfo {
+    fn from(installed: InstalledPlugin) -> Self {
+        InstalledPluginInfo {
+            id: installed.manifest.id.as_str().to_string(),
+            version: installed.manifest.version.as_str().to_string(),
+            version_dir: installed.version_dir,
+            plugin_data_dir: installed.plugin_data_dir,
+        }
+    }
+}
+
+/// Serializes the entire install flow across concurrent `install_plugin`
+/// invocations (held as Tauri managed state, `Arc<InstallLock>`, so every
+/// call to the `install_plugin` command shares the same lock).
+///
+/// `install_plugin_into`'s case-insensitive-collision check
+/// (`find_case_insensitive_id_collision`) and the directory creation that
+/// follows it are two separate steps with a window in between — without
+/// something serializing whole installs, two concurrent installs racing for
+/// colliding ids (identical or case-variant) could both pass the check
+/// before either creates its directory, the exact TOCTOU the 2026-11-29
+/// BLOCKERS.md entry on PR #49 flagged as a non-blocking follow-up once a
+/// real command existed to call this from. Per-id locking would close the
+/// same window with less contention, but install is a rare, user-initiated,
+/// not-performance-sensitive action — a single process-wide lock is the
+/// simplest correct fix (CODING_STANDARDS.md #1/#2, KISS/YAGNI) and makes
+/// "only one install runs at a time" trivially true by construction rather
+/// than by reasoning about per-id lock scope.
+pub struct InstallLock {
+    lock: Mutex<()>,
+}
+
+impl InstallLock {
+    pub fn new() -> Self {
+        InstallLock { lock: Mutex::new(()) }
+    }
+
+    /// The real entry point: runs `install_plugin` (which resolves
+    /// `~/.argoptic`) with the lock held for the whole operation.
+    pub async fn install(&self, package_dir: &Path) -> Result<InstalledPlugin, InstallError> {
+        let _guard = self.lock.lock().await;
+        install_plugin(package_dir)
+    }
+
+    /// Same as `install`, but takes the root explicitly — lets tests drive
+    /// two concurrent installs against the same throwaway temp root without
+    /// touching the real `~/.argoptic` on the machine running them, the same
+    /// way `install_plugin_into` does for `install_plugin`.
+    pub(crate) async fn install_into(
+        &self,
+        package_dir: &Path,
+        root: &Path,
+    ) -> Result<InstalledPlugin, InstallError> {
+        let _guard = self.lock.lock().await;
+        install_plugin_into(package_dir, root)
+    }
+}
+
+impl Default for InstallLock {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Installs the plugin package at `package_dir` (must contain
@@ -306,6 +387,7 @@ fn copy_dir_contents(src: &Path, dest: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     /// Creates and returns a fresh, uniquely-named directory under the OS
     /// temp dir — used both as a synthetic package source and as an
@@ -481,5 +563,104 @@ mod tests {
 
         fs::remove_dir_all(&package).ok();
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// Reproduces the exact concurrent scenario the 2026-11-29 BLOCKERS.md
+    /// entry on PR #49 described as the still-open follow-up: two installs
+    /// for case-colliding ids ("Foo" vs "foo", different versions so the
+    /// pre-existing `version_dir.exists()` check can't catch it either),
+    /// dispatched genuinely concurrently via `tokio::spawn` + a `Barrier` so
+    /// both reach `InstallLock::install_into` at essentially the same
+    /// instant. Without `InstallLock` serializing the whole install (check +
+    /// directory creation) as a single critical section, both tasks could
+    /// pass `find_case_insensitive_id_collision` before either had created
+    /// its directory. With it, the outcome must be identical to running them
+    /// one after the other: exactly one install wins, the other is rejected
+    /// as a collision, and only one version directory ever lands on disk —
+    /// never a race, never both "succeeding" into a merged directory.
+    #[test]
+    fn concurrent_installs_with_case_colliding_ids_do_not_race() {
+        tauri::async_runtime::block_on(async {
+            let lock = Arc::new(InstallLock::new());
+            let root = unique_temp_dir("root-concurrent-race");
+
+            let package_foo = unique_temp_dir("pkg-concurrent-foo");
+            write_fixture_package(&package_foo, "Foo", "1.0.0");
+            let package_lower_foo = unique_temp_dir("pkg-concurrent-lower-foo");
+            write_fixture_package(&package_lower_foo, "foo", "2.0.0");
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+            let task_a = tokio::spawn({
+                let lock = lock.clone();
+                let root = root.clone();
+                let package = package_foo.clone();
+                let barrier = barrier.clone();
+                async move {
+                    barrier.wait().await;
+                    lock.install_into(&package, &root).await
+                }
+            });
+            let task_b = tokio::spawn({
+                let lock = lock.clone();
+                let root = root.clone();
+                let package = package_lower_foo.clone();
+                let barrier = barrier.clone();
+                async move {
+                    barrier.wait().await;
+                    lock.install_into(&package, &root).await
+                }
+            });
+
+            let (result_a, result_b) = tokio::join!(task_a, task_b);
+            let results = [
+                result_a.expect("task A should not panic"),
+                result_b.expect("task B should not panic"),
+            ];
+
+            let ok_count = results.iter().filter(|r| r.is_ok()).count();
+            let collision_count = results
+                .iter()
+                .filter(|r| matches!(r, Err(InstallError::CaseInsensitiveIdCollision { .. })))
+                .count();
+            assert_eq!(
+                ok_count, 1,
+                "exactly one of the two case-colliding concurrent installs must succeed, got {results:?}"
+            );
+            assert_eq!(
+                collision_count, 1,
+                "the other must be deterministically rejected as a case-insensitive \
+                 collision rather than racing, got {results:?}"
+            );
+
+            let plugins_dir = root.join("plugins");
+            let top_level_dirs: Vec<_> = fs::read_dir(&plugins_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(
+                top_level_dirs.len(),
+                1,
+                "exactly one top-level plugin directory must exist after the race \
+                 settles, got {top_level_dirs:?}"
+            );
+
+            let version_dirs: Vec<_> = fs::read_dir(plugins_dir.join(&top_level_dirs[0]).join("versions"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(
+                version_dirs.len(),
+                1,
+                "only the winning install's version directory must exist — a \
+                 non-serialized race would let both installs' create_dir_all \
+                 calls land under the same physical (case-folded) directory, got \
+                 {version_dirs:?}"
+            );
+
+            fs::remove_dir_all(&package_foo).ok();
+            fs::remove_dir_all(&package_lower_foo).ok();
+            fs::remove_dir_all(&root).ok();
+        });
     }
 }
