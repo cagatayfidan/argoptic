@@ -84,6 +84,11 @@ Session-local Task sistemi (yukarıdaki lifecycle) tek konuşma içinde geçerli
 
 Her mimari blokaj veya security red flag'i (architect, security, ya da orchestrator tespit ettiğinde) repo köküne **`BLOCKERS.md`'ye eklenir** (append-only, format dosyanın başında) — issue/PR comment'ine yazılması yetmez, BLOCKERS.md'de de mutlaka yer almalı. Çözüldüğünde aynı girdi RESOLVED olarak güncellenir, silinmez.
 
+**Bir blocker, pipeline'ı global olarak durdurmaz** — sadece doğrudan etkilediği issue(lar) durur, bağımsız diğer işler (yeni backlog item'ları, farklı branch'lerdeki implementasyonlar) normal şekilde açılmaya/ilerlemeye devam eder.
+- Bir blocker yüzünden bir iş gerçekten duruyorsa (implementer ilerleyemiyor, review tıkandı vb.), o issue'ya `status:blocked` label'ı eklenir + `BLOCKERS.md`'deki ilgili girdiye referans verilir (issue comment'inde).
+- Blocker RESOLVED olduğunda, etkilenen issue'dan `status:blocked` label'ı kaldırılır, iş normal akışına devam eder.
+- Yeni bir backlog issue'su açarken mevcut bir OPEN blocker'ın o issue'yu etkilemediği değerlendirilmişse, `status:blocked` eklenmez — varsayılan davranış "engelleniyor" değil, "etkilenmiyor"dur.
+
 ## Sentezleme
 
 Paralel çalışan agent'ların çıktıları çakışırsa (örn. architect bir şeyi onaylar ama security risk bulur), kendi başına birini geçersiz saymadan kullanıcıya trade-off'u göster ve karar ver. Agent çıktılarını `architecture-notes.md` / `design-guidelines.md` ile tutarlı hale getirmek senin (orchestrator) sorumluluğun — agent'lar kendi dosyalarını güncelliyor ama çakışan girdileri kullanıcıya sen taşıyorsun.
