@@ -26,12 +26,25 @@ use crate::manifest::PluginManifest;
 /// How long the main process waits for a response to an outbound
 /// `plugin.call` IPC request before treating the child as hung
 /// (architecture-notes.md 4.3's IPC watchdog, the "dış/son hat").
-const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// Must strictly exceed every operation-specific timeout a `plugin.call` can
+/// legitimately take while still inside its own budget — e.g.
+/// `HOST_FETCH_TIMEOUT` below. If this were allowed to be smaller (it used to
+/// be, at 5s, found in the #34 security review of PR #32), a legitimate,
+/// permitted `host_fetch` that simply uses the time it's entitled to (5-10s)
+/// would trip this outer watchdog first and have the entire plugin-host
+/// process violently killed, instead of its own inner timeout returning a
+/// clean per-call JSON-RPC error. This is a pure ordering requirement:
+/// whichever inner timeout is largest must still be strictly less than this
+/// one.
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long a single outbound `host_fetch` HTTP request may run before it's
 /// abandoned. Independent of `CALL_TIMEOUT` above — this bounds the main
 /// process's own network call so a slow/stalled remote server can't block it
-/// indefinitely (defense in depth, CODING_STANDARDS.md #5).
+/// indefinitely (defense in depth, CODING_STANDARDS.md #5). Must stay
+/// strictly less than `CALL_TIMEOUT` — see the ordering note on that
+/// constant.
 const HOST_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Upper bound on how many bytes of a `host_fetch` response body the main
@@ -738,6 +751,129 @@ mod tests {
             assert!(
                 !handle.healthy.load(Ordering::SeqCst),
                 "plugin should be marked unhealthy after a watchdog timeout"
+            );
+        });
+    }
+
+    /// A dummy "plugin-host" that speaks just enough of the protocol for the
+    /// test below: read one `plugin.call` line (ignored), forward a fixed
+    /// `host.invoke` request for `host_fetch` against `url`, relay whatever
+    /// line the main process sends back verbatim as the `plugin.call`
+    /// response, then — like the real `plugin-host`'s own loop — keep
+    /// reading (and discarding) lines until stdin closes, rather than
+    /// exiting on its own. That makes a post-call liveness check on this
+    /// process meaningful: it can only still be running because nothing
+    /// killed it, never because it happened to finish its own script.
+    /// Relaying the reply verbatim is valid here only because the main
+    /// process's `host.invoke` reply (`{"result": ..., "id": 1}`, see
+    /// `handle_host_invoke`) and the `plugin.call` response this needs to
+    /// send (`{"id": 1, "result": ...}`) are the same JSON object — key
+    /// order doesn't matter — since this is always the first call on a
+    /// freshly activated handle (`next_id` starts at 1). Shells out rather
+    /// than spawning a real Wasm module (mirrors `hanging_command()` above)
+    /// so this test exercises the main process's own IPC/host_fetch timing
+    /// without needing a wasm32 build pipeline.
+    fn fake_host_fetch_plugin_command(url: &str) -> Command {
+        let invoke_line = json!({
+            "method": "host.invoke",
+            "params": { "fn": "host_fetch", "args": { "url": url } },
+            "id": 1
+        })
+        .to_string();
+
+        if cfg!(windows) {
+            let script = format!(
+                "[Console]::In.ReadLine() | Out-Null; \
+                 [Console]::Out.WriteLine('{invoke_line}'); [Console]::Out.Flush(); \
+                 $reply = [Console]::In.ReadLine(); \
+                 [Console]::Out.WriteLine($reply); [Console]::Out.Flush(); \
+                 while ($true) {{ $line = [Console]::In.ReadLine(); if ($null -eq $line) {{ break }} }}"
+            );
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            cmd
+        } else {
+            let script = format!(
+                "read _; echo '{invoke_line}'; read reply; echo \"$reply\"; \
+                 while read -r _; do :; done"
+            );
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &script]);
+            cmd
+        }
+    }
+
+    /// Regression test for the #34 security review of PR #32: a `host_fetch`
+    /// that legitimately uses time well inside its own `HOST_FETCH_TIMEOUT`
+    /// (10s) budget — here, 6s, which is also well past the *old* 5s
+    /// `CALL_TIMEOUT` — must complete with a clean result through the real
+    /// outer watchdog (`PluginLifecycleManager::call`, not
+    /// `call_with_timeout` with a test-chosen value), not have the whole
+    /// plugin-host process killed out from under it.
+    #[test]
+    fn slow_but_in_budget_host_fetch_completes_without_killing_plugin_host() {
+        tauri::async_runtime::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test listener");
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    // Between the old, buggy 5s CALL_TIMEOUT and the 10s
+                    // HOST_FETCH_TIMEOUT — legitimate and in-budget, but
+                    // long enough to have tripped the outer watchdog before
+                    // this fix.
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    let body = "delayed-ok";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+
+            let manifest = Arc::new(manifest_with(true, &["127.0.0.1"], &["host_fetch"]));
+            let command = fake_host_fetch_plugin_command(&format!("http://{addr}/"));
+
+            let manager = PluginLifecycleManager::new();
+            manager
+                .activate("slow-host-fetch-plugin".to_string(), command, manifest)
+                .await
+                .expect("spawning the fake plugin-host should succeed");
+
+            let pid = {
+                let handles = manager.handles.lock().await;
+                handles
+                    .get("slow-host-fetch-plugin")
+                    .unwrap()
+                    .child
+                    .id()
+                    .expect("child should still have a pid right after spawn")
+            };
+
+            let result = manager
+                .call("slow-host-fetch-plugin", "plugin.call", json!({}))
+                .await
+                .expect("an in-budget host_fetch must complete cleanly, not be killed");
+            assert_eq!(result["result"]["status"], 200);
+            assert_eq!(result["result"]["body"], "delayed-ok");
+
+            assert!(
+                pid_is_running(pid),
+                "plugin-host must still be running after an in-budget host_fetch"
+            );
+            let handles = manager.handles.lock().await;
+            assert!(
+                handles
+                    .get("slow-host-fetch-plugin")
+                    .unwrap()
+                    .healthy
+                    .load(Ordering::SeqCst),
+                "plugin-host must still be marked healthy after an in-budget host_fetch"
             );
         });
     }

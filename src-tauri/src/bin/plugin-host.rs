@@ -28,15 +28,33 @@ use extism::{CurrentPlugin, Function, Manifest as ExtismManifest, Plugin, UserDa
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-/// Upper bound on a single `plugin.call`'s execution time, enforced by
+/// Upper bound on a single `plugin.call`'s *compute* time, enforced by
 /// extism's own epoch-interruption mechanism (`Manifest::with_timeout`,
 /// backed by `config.epoch_interruption(true)` that extism always sets).
-/// Deliberately *shorter* than the main process's own IPC watchdog
-/// (`plugin_lifecycle::CALL_TIMEOUT`, 5s): this is the inner/first defense
-/// line from architecture-notes.md 4.6 ("Wasm seviyesindeki extism
-/// epoch-timeout bu sürecin ilk/iç savunma hattı, process watchdog ise
-/// dış/son hat") — it must trip and return a clean JSON-RPC error before the
-/// outer watchdog would give up and kill this whole process.
+///
+/// This only bounds pure Wasm execution: wasmtime's epoch counter is checked
+/// at points compiled into Wasm bytecode (loop back-edges / function entries)
+/// and is NEVER polled while control is parked inside a native host-function
+/// callback doing blocking I/O — which is exactly what happens here while a
+/// forwarded host function (`make_forwarding_function` below) blocks on
+/// `read_line()` waiting for the main process's `host.invoke` reply. So for a
+/// call that's blocked on a host-function round-trip (the architecture's own
+/// primary example, architecture-notes.md 4.5's `host_fetch`), this timeout
+/// cannot fire at all — it is not a defense against a slow/stalled host call,
+/// only against a compute-bound Wasm loop. (A prior version of this comment
+/// incorrectly claimed epoch-interruption was a general inner defense line
+/// for all calls, including this one; see the #34 security review of PR #32.)
+///
+/// The actual bound on a blocking host-function round-trip is that
+/// operation's own timeout on the main-process side (e.g.
+/// `plugin_lifecycle::HOST_FETCH_TIMEOUT`, 10s) — that one has to be the
+/// line of defense, and it in turn must stay strictly *less* than the main
+/// process's outer IPC watchdog (`plugin_lifecycle::CALL_TIMEOUT`, 15s), so a
+/// legitimate, in-budget host-function call always gets a clean per-call
+/// JSON-RPC error instead of having this whole process killed out from under
+/// it. For purely compute-bound calls (no blocking host function involved),
+/// this 4.5s epoch timeout is still deliberately shorter than that same
+/// outer watchdog, for the same reason.
 const CALL_TIMEOUT: Duration = Duration::from_millis(4_500);
 
 /// Upper bound on the plugin's Wasm linear memory (one page = 64 KiB, so 256
