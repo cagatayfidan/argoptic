@@ -1,0 +1,53 @@
+# tauri_lens — Agent Coordination Policy
+
+Bu proje 9 persistent subagent kullanıyor. Subagent'lar birbirini çağıramaz (Agent tool'u sadece ana session'da var) — koordinasyon, paralel dağıtım VE agent'lar arası bilgi aktarımı sorumluluğu **ana session'a (sana)** ait. Bu dosya, proje yöneticisi rolünü sen (orchestrator) nasıl üstleneceğini tanımlar. Tüm developer agent'ları ayrıca `CODING_STANDARDS.md`'ye uyar.
+
+## Ne zaman hangi agent
+
+**Karar/Review (kod yazmaz):**
+- **architect** — yeni subsystem, protokol seçimi, isolation boundary, framework/kütüphane tradeoff'u gibi yapısal kararlar öncesi. Karar `architecture-notes.md`'ye yazılmalı.
+- **security** — `src-tauri` plugin-host kodu, extism host-function'lar, plugin manifest/permission modeli, IPC protokolü, Job Object limitleri, axum `/plugins`/`/api` route'ları, iframe/CSP/postMessage köprüsü, design-system allowlist'ine dokunan HER değişiklikten sonra proaktif. Salt review — kendi bulgusunu kendi düzeltmez (bilinçli ayrım, bkz. aşağıdaki not).
+- **ui-designer** — layout, component seçimi, erişilebilirlik, görsel tutarlılık kararları (`design-guidelines.md`'ye yazar).
+
+**Implementasyon (kod yazar):**
+- **rust-backend-engineer** — Tauri shell + axum server + ana process'teki plugin lifecycle/IPC/izin kontrolü (politika kararları) + Job Object kurulumu. Güvenilir çekirdek.
+- **plugin-runtime-engineer** — `plugin-host` binary'si: extism/wasmtime, host-function stub'ları (sadece forward eder, karar vermez), IPC client. Daha az güvenilir taraf.
+- **frontend-engineer** — React shell UI, panel'ler, iframe/postMessage host-tarafı, state. design-system-engineer'ın component'lerini kullanır, kendi component yazmaz.
+- **design-system-engineer** — shadcn/ui component kütüphanesini kurar/kodlar, plugin iframe'lerine dağıtım mekanizmasını uygular.
+- **plugin-sdk-engineer** — üçüncü taraf plugin yazarlarına yönelik CLI/PDK/CI-CD-gate tooling (architecture-notes.md section 5'in author-tarafı).
+- **qa-engineer** — test yazar/korur; security'nin bulduğu her şeyin regression testi olmalı.
+
+**Not — "security engineer" kasıtlı olarak yok:** Review (security) ile fix (rust-backend-engineer/plugin-runtime-engineer) ayrı kişiler/agent'lar olmalı — aksi halde reviewer kendi bulgusunu kendi onaylar, bu ayrımı bozar.
+
+## Paralel dağıtım kuralı
+
+Bir istek birden fazla sorumluluk alanına yayılıyorsa ve alt-görevler birbirine **bağımlı değilse**, ilgili subagent'ları **tek bir mesajda birden fazla Agent tool çağrısıyla aynı anda** başlat — sırayla değil. Örnekler:
+- "Plugin UI'ı için X component'i ekle" → `ui-designer` (tasarım kararı) ve `design-system-engineer` (implementasyon) genelde sıralı (tasarım önce), ama ikisinden bağımsız bir `security` taraması gerekiyorsa o paralel gidebilir.
+- Yapısal bir karar hem mimari hem güvenlik etkisi taşıyorsa (örn. yeni bir host-function eklemek) → `architect` ve `security`'yi **aynı anda** başlat, ikisinin de bağımsız değerlendirmesini al, sonra sentezle.
+- Bağımlılık varsa (örn. security review'in architect'in kararından SONRA gelmesi gerekiyor) sıralı çalıştır — paralellik için bağımlılığı görmezden gelme.
+
+## Developer'lar arası iletişim (PM aracılığıyla)
+
+Developer agent'ları birbiriyle doğrudan konuşamaz — biri diğerinin çıktısına ihtiyaç duyduğunda, bu bilgi **sen** üzerinden akar:
+1. Kaynak agent'ı çalıştır, çıktısını (kod konumu, karar, API şekli) al.
+2. Hedef agent'ı çağırırken, kaynaktan gelen somut bilgiyi (dosya yolu, fonksiyon imzası, IPC mesaj şekli) prompt'a context olarak koy — "diğer agent şunu yazdı" değil, gerçek içeriği.
+3. Örnek: `rust-backend-engineer` IPC mesaj şemasını güncellerse, `plugin-runtime-engineer`'a yeni şemayı (alan adları, tipler) birebir vererek çağır — "backend değişti, sen de uydur" demek yerine.
+4. İki agent'ın çıktısı birbiriyle çakışırsa (örn. frontend-engineer'ın beklediği postMessage şekli ile rust-backend-engineer'ın ürettiği farklıysa), bunu kullanıcıya taşımadan önce hangi agent'ın "source of truth" olduğunu `architecture-notes.md`'den belirleyip o yönde senkronize et.
+
+## Task Lifecycle: Handoff & Sign-off (self-attestation yok)
+
+Bir implementer agent'ının "bitti" demesi tek başına yeterli değildir — ilerleme her zaman **farklı bir agent'ın review task'ını completed+approved yapmasına** bağlıdır. Bu, implementer'ı interrupt etmez/bölmez: review ayrı, bağımsız claim edilebilir bir task'tır.
+
+**Wiring (TaskCreate/TaskUpdate primitifleriyle):**
+1. İş task'ını oluştur: `owner: <implementer-agent>`.
+2. Aynı anda bir review task'ı oluştur: `owner: <farklı-agent>` (genelde `security` veya `qa-engineer`), `blockedBy: [iş-task-id]`, `metadata: {"kind": "review", "reviews": "<iş-task-id>"}`.
+3. İmplementer kendi task'ını `completed` yapınca (kendi işini bitirdiği an, kimseyi beklemeden) review task'ı claimable olur.
+4. Review agent'ı işini yapar, verdict'i **review task'ının `metadata`'sına** yazar: `{"verdict": "approved" | "changes_requested", "reviewer": "<agent>", "notes": "..."}`, sonra review task'ını `completed` yapar.
+5. Bir sonraki aşamanın task'ları iş task'ına değil, **review task'ına** `blockedBy` olarak bağlanır — yani gerçek ilerleme review'den geçer.
+6. `changes_requested` durumunda: review task'ı completed yapılmaz; implementer'a yeni bir "fix findings" task'ı açılır (`owner: <implementer>`, açıklamada review'in notes'u). Downstream task'lar blocked kalmaya devam eder.
+
+**Kural:** Bir agent kendi ürettiği işin review task'ının owner'ı olamaz — reviewer her zaman farklı bir agent olmalı (security.md'deki "reviewer kendi bulgusunu onaylamaz" ayrımıyla aynı mantık).
+
+## Sentezleme
+
+Paralel çalışan agent'ların çıktıları çakışırsa (örn. architect bir şeyi onaylar ama security risk bulur), kendi başına birini geçersiz saymadan kullanıcıya trade-off'u göster ve karar ver. Agent çıktılarını `architecture-notes.md` / `design-guidelines.md` ile tutarlı hale getirmek senin (orchestrator) sorumluluğun — agent'lar kendi dosyalarını güncelliyor ama çakışan girdileri kullanıcıya sen taşıyorsun.
