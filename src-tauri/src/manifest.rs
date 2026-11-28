@@ -65,6 +65,14 @@ impl<'de> Deserialize<'de> for SafeRelativePath {
 /// with zero separators they'd otherwise slip through as "no separator
 /// present" while still resolving to the current/parent directory once
 /// joined onto a real path.
+///
+/// Validated via `Path::components()` (same mechanism as `SafeRelativePath`),
+/// not literal `contains('/')`/`contains('\\')` checks: a bare Windows
+/// drive-letter prefix like `"C:"`/`"D:"` contains neither character but is
+/// still a `Component::Prefix`, and `PathBuf::push`/`.join()` discards the
+/// entire existing buffer when such a component is pushed — a single
+/// `Component::Normal` is the only shape that is safe to join onto a real
+/// path without that or any other special-casing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathSegment(String);
 
@@ -77,13 +85,13 @@ impl PathSegment {
         if raw.is_empty() {
             return Err("must not be empty".to_string());
         }
-        if raw.contains('/') || raw.contains('\\') {
-            return Err(format!("'{raw}' must not contain a path separator"));
+        let mut components = Path::new(raw).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(_)), None) => Ok(PathSegment(raw.to_string())),
+            _ => Err(format!(
+                "'{raw}' must be a single path segment (no separators, '.', '..', or drive/root prefix)"
+            )),
         }
-        if raw == "." || raw == ".." {
-            return Err(format!("'{raw}' must not be '.' or '..'"));
-        }
-        Ok(PathSegment(raw.to_string()))
     }
 }
 
@@ -393,6 +401,32 @@ mod tests {
           "id": "com.example.pod-metrics",
           "version": "C:\\Windows",
           "name": "Absolute",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn id_rejects_bare_drive_letter() {
+        let json = r#"
+        {
+          "id": "C:",
+          "version": "1.0.0",
+          "name": "Bare Drive",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn version_rejects_bare_drive_letter() {
+        let json = r#"
+        {
+          "id": "com.example.pod-metrics",
+          "version": "D:",
+          "name": "Bare Drive",
           "entry": { "wasm": "module.wasm", "ui": "ui/index.html" }
         }
         "#;
