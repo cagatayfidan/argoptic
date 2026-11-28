@@ -71,6 +71,19 @@ Session-local Task sistemi (yukarıdaki lifecycle) tek konuşma içinde geçerli
 
 **Sub-issue limiti not:** GitHub'da bir parent issue'ya en fazla 100 sub-issue eklenebiliyor. Bu yüzden her implementasyon issue'su kendi parent'ıdır — asla "tüm proje review'ları" gibi tek bir global epic'in sub-issue'u olarak açılmaz.
 
+## Branching (zorunlu — her iş kendi branch'inde)
+
+1. Bir implementasyon issue'su (#N) dispatch edilmeden önce `master`'dan `issue-<N>-<kısa-slug>` branch'i oluşturulur (örn. `issue-5-embed-axum-server`).
+2. İmplementer agent SADECE bu branch üzerinde çalışır — doğrudan `master`'a commit atılmaz.
+3. İş bitince bu branch'ten `master`'a PR açılır (`gh pr create`), body'de `Closes #N`.
+4. Review sub-issue'u artık PR diff'i üzerinden değerlendirilir (reviewer `gh pr diff <PR>` kullanır) — sign-off modeli aynı (ayrı review sub-issue'u, `metadata`/label/comment ile verdict), ama inceleme konusu somut bir diff oldu.
+5. `review:approved` + sub-issue kapanınca PR merge edilir (`gh pr merge --squash`), issue `Closes #N` sayesinde otomatik kapanır.
+6. `review:changes-requested` durumunda PR açık kalır, branch'te düzeltme devam eder, merge edilmez.
+
+## Mimari Blokaj / Red Flag Log (BLOCKERS.md)
+
+Her mimari blokaj veya security red flag'i (architect, security, ya da orchestrator tespit ettiğinde) repo köküne **`BLOCKERS.md`'ye eklenir** (append-only, format dosyanın başında) — issue/PR comment'ine yazılması yetmez, BLOCKERS.md'de de mutlaka yer almalı. Çözüldüğünde aynı girdi RESOLVED olarak güncellenir, silinmez.
+
 ## Sentezleme
 
 Paralel çalışan agent'ların çıktıları çakışırsa (örn. architect bir şeyi onaylar ama security risk bulur), kendi başına birini geçersiz saymadan kullanıcıya trade-off'u göster ve karar ver. Agent çıktılarını `architecture-notes.md` / `design-guidelines.md` ile tutarlı hale getirmek senin (orchestrator) sorumluluğun — agent'lar kendi dosyalarını güncelliyor ama çakışan girdileri kullanıcıya sen taşıyorsun.
