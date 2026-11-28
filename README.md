@@ -15,12 +15,12 @@ What's merged and working on `master` today:
 - **Tauri v2 + React shell** with an embedded [axum](https://github.com/tokio-rs/axum) HTTP server, started in Tauri's setup hook and bound to a per-launch random auth token (sent via a custom header, never embedded in a URL).
 - **Plugin manifest schema and validator** — plugin `manifest.json` files are parsed and validated in the main process before anything runs.
 - **Plugin lifecycle management** — the main process can spawn a `plugin-host` child process per plugin, and enforces the `host_fetch` permission check (`allowed_hosts`) itself, not inside the less-trusted child.
-- **`plugin-host` binary skeleton** — a separate process that speaks newline-delimited JSON-RPC over stdio with the main process. The IPC framing and lifecycle/watchdog plumbing are in place.
+- **`plugin-host` binary** — a separate process that speaks newline-delimited JSON-RPC over stdio with the main process. The IPC framing and lifecycle/watchdog plumbing are in place.
+- **Real Wasm execution.** `plugin-host` instantiates an actual [extism](https://extism.org/) `Plugin` from the manifest-declared `.wasm` module, with an epoch-based compute timeout and a memory cap read from the manifest. Every `host_functions` entry the manifest declares is wired up as a forwarding function that blocks on a host-invoke round-trip to the main process and relays back its decision — `plugin-host` itself still never makes a permission call. `plugin.call` requests now actually run the loaded plugin and return its real result, with the IPC watchdog budget ordered so in-budget host-function calls can't trip the outer watchdog.
 - **shadcn/ui + Tailwind design system** for the main application shell (Base UI primitives, Tailwind v4).
 
 What's explicitly **not** done yet, even though the scaffolding exists:
 
-- **Wasm execution itself is stubbed.** `plugin-host` links against [extism](https://extism.org/) but does not yet instantiate or call a real `.wasm` module — this is tracked as an open issue/PR and is the next major piece of work.
 - Windows Job Object resource limits for `plugin-host` are deferred (not yet applied).
 - The main window's CSP is currently unset; this is a known open item.
 
