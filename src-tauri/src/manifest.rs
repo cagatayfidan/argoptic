@@ -55,6 +55,48 @@ impl<'de> Deserialize<'de> for SafeRelativePath {
     }
 }
 
+/// A single path *segment* — used for `id`/`version`, which are not relative
+/// paths (they can be multiple components) but single directory names that
+/// get interpolated directly into `plugins/<id>/versions/<version>/`
+/// (architecture-notes.md section 4.1). Unlike `SafeRelativePath`, no path
+/// separator is tolerated at all: `"../../other-plugin"` or `"a/b"` must be
+/// rejected outright, not merely traversal-checked, since a legitimate
+/// multi-segment value has no meaning here. `"."`/`".."` are rejected too —
+/// with zero separators they'd otherwise slip through as "no separator
+/// present" while still resolving to the current/parent directory once
+/// joined onto a real path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathSegment(String);
+
+impl PathSegment {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() {
+            return Err("must not be empty".to_string());
+        }
+        if raw.contains('/') || raw.contains('\\') {
+            return Err(format!("'{raw}' must not contain a path separator"));
+        }
+        if raw == "." || raw == ".." {
+            return Err(format!("'{raw}' must not be '.' or '..'"));
+        }
+        Ok(PathSegment(raw.to_string()))
+    }
+}
+
+impl<'de> Deserialize<'de> for PathSegment {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        PathSegment::parse(&raw).map_err(de::Error::custom)
+    }
+}
+
 /// A single `permissions.network.allowed_hosts` entry. Wildcards (or anything
 /// that would grant broader-than-explicit access) can never be deserialized.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,7 +153,7 @@ pub struct NetworkPermissions {
 #[serde(deny_unknown_fields)]
 pub struct Permissions {
     #[serde(default)]
-    pub filesystem: Vec<String>,
+    pub filesystem: Vec<SafeRelativePath>,
     #[serde(default)]
     pub network: NetworkPermissions,
     #[serde(default)]
@@ -130,8 +172,8 @@ pub struct Entry {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginManifest {
-    pub id: String,
-    pub version: String,
+    pub id: PathSegment,
+    pub version: PathSegment,
     pub name: String,
     pub entry: Entry,
     #[serde(default)]
@@ -208,7 +250,7 @@ mod tests {
     #[test]
     fn valid_manifest_parses() {
         let manifest: PluginManifest = serde_json::from_str(VALID_MANIFEST).unwrap();
-        assert_eq!(manifest.id, "com.example.pod-metrics");
+        assert_eq!(manifest.id.as_str(), "com.example.pod-metrics");
         assert_eq!(manifest.entry.wasm.as_path(), Path::new("module.wasm"));
         assert_eq!(manifest.entry.ui.as_path(), Path::new("ui/index.html"));
         assert!(manifest.permissions.network.allow_fetch);
@@ -306,6 +348,86 @@ mod tests {
     }
 
     #[test]
+    fn id_rejects_parent_dir_traversal() {
+        let json = r#"
+        {
+          "id": "../../other-plugin",
+          "version": "1.0.0",
+          "name": "Traversal",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn id_rejects_path_separator() {
+        let json = r#"
+        {
+          "id": "com.example/pod-metrics",
+          "version": "1.0.0",
+          "name": "Separator",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn version_rejects_parent_dir_traversal() {
+        let json = r#"
+        {
+          "id": "com.example.pod-metrics",
+          "version": "../../1.0.0",
+          "name": "Traversal",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn version_rejects_absolute_path() {
+        let json = r#"
+        {
+          "id": "com.example.pod-metrics",
+          "version": "C:\\Windows",
+          "name": "Absolute",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn filesystem_permission_rejects_parent_dir_traversal() {
+        let json = r#"
+        {
+          "id": "com.example.pod-metrics",
+          "version": "1.0.0",
+          "name": "Traversal",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" },
+          "permissions": { "filesystem": ["../../../Users"] }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
+    fn filesystem_permission_rejects_absolute_path() {
+        let json = r#"
+        {
+          "id": "com.example.pod-metrics",
+          "version": "1.0.0",
+          "name": "Absolute",
+          "entry": { "wasm": "module.wasm", "ui": "ui/index.html" },
+          "permissions": { "filesystem": ["/", "C:\\"] }
+        }
+        "#;
+        assert!(serde_json::from_str::<PluginManifest>(json).is_err());
+    }
+
+    #[test]
     fn load_manifest_reads_and_parses_file() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!(
@@ -318,7 +440,7 @@ mod tests {
         fs::remove_file(&path).ok();
 
         let manifest = result.unwrap();
-        assert_eq!(manifest.id, "com.example.pod-metrics");
+        assert_eq!(manifest.id.as_str(), "com.example.pod-metrics");
     }
 
     #[test]
