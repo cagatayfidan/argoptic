@@ -51,3 +51,26 @@ Format:
   Same effect for a malicious `id` instead of `version`. This is the exact "id/version used as filesystem path segments" failure mode architecture-notes.md section 4.1 and the previous BLOCKERS entry warned about, achieved without any `..` at all — once install/activation code does the `.join()`/`.push()` chain 4.1 specifies, a plugin declaring `id`/`version` as a bare drive letter silently redirects its install/storage path onto another drive instead of erroring or traversing within the known tree. None of the 6 new tests in PR #20 catch this (`version_rejects_absolute_path` uses `"C:\Windows"`, which contains a literal `\` and is caught by the separator check, masking that the bare drive-letter form without a trailing separator is untested and unblocked).
 - **Önerilen çözüm:** Reimplement `PathSegment::parse` using `Path::new(raw).components()` the same way `SafeRelativePath` does — require exactly one `Component::Normal` and reject anything else (`Prefix`, `RootDir`, `CurDir`, `ParentDir`), instead of hand-rolled separator-character checks. Add a test asserting a bare `"C:"` (no backslash) is rejected for both `id` and `version`.
 - **Çözüm (RESOLVED ise):** —
+
+## 2026-11-28 — `Path::components()` validation (PathSegment and SafeRelativePath) blind to NTFS Alternate-Data-Stream colons, letting one plugin attach invisible data to another plugin's directory entry (PR #20, round 3)
+
+- **Issue/PR:** #23 (round-3 review sub-issue of #6) / PR #20
+- **Tespit eden:** security-reviewer
+- **Durum:** OPEN
+- **Açıklama:** Round-2 fix in `src-tauri/src/manifest.rs` correctly closes the bare-drive-letter `PathSegment` gap from the previous entry (verified empirically again this round: `"C:"`, `"D:"`, `"z:"`, `"C:\"`, `"C:foo"`, `"C:.."`, UNC `"\server\share"`, `"\?\C:\"` are all now rejected via the `Path::components()` single-`Normal` check, and the two new `*_rejects_bare_drive_letter` tests pass).
+  However, the `Component`-based strategy itself — used by both `PathSegment` (`id`/`version`) and `SafeRelativePath` (`entry.wasm`, `entry.ui`, `permissions.filesystem`) — has a second blind spot unrelated to drive letters: Rust's `Path::components()` only special-cases a colon when it is the second character of a recognized drive prefix (`Component::Prefix`); any other colon inside a component (e.g. `"other-plugin:hidden"`, `"module:evil.wasm"`, `"ui/index.html:evil"`) is **not** split out at all and comes back as an ordinary `Component::Normal`, so it sails through both validators unchanged.
+  Verified empirically against real NTFS on this host (not just logically) that this matters once the exact join-then-write step architecture-notes.md section 4.1/4.6 specifies is performed:
+  ```rust
+  // parent dir "real-plugin-id" already exists (e.g. an already-installed plugin)
+  fs::write(base.join("real-plugin-id:evilstream"), b"hello") // -> Ok(())
+  fs::read_dir(base.join("real-plugin-id"))                    // -> [] (stream invisible to listing)
+  fs::metadata(base.join("real-plugin-id")).map(|m| m.len())   // -> Ok(0)
+
+  // parent doesn't exist yet at all
+  fs::write(base.join("brandnew-nonexistent:evilstream"), b"hi") // -> Ok(())
+  // creates a 0-byte *visible* file "brandnew-nonexistent" and stores the real
+  // payload entirely inside the hidden ":evilstream" stream.
+  ```
+  A manifest with `id`/`version`/`entry.wasm`/`entry.ui`/a `permissions.filesystem` entry containing an embedded colon (anywhere other than drive-prefix position) therefore parses successfully today and, once install/storage code writes a file at a path built from it, can attach invisible data to **another plugin's existing directory entry** (undetectable by `read_dir`/`metadata().len()`-based storage audits or quota checks — breaking the cross-plugin isolation guarantee in 4.6) or create a file that looks empty while hiding its real payload in a stream no normal listing shows. `fs::create_dir` (not `write`) with an embedded colon does fail outright in both the pre-existing- and non-existing-base cases, so this specifically threatens any file-level write built from these types, not directory creation itself.
+- **Önerilen çözüm:** This cannot be fixed by enumerating more `Component` variants — Rust's parser never exposes ADS colons as a component at all. Add an explicit, additional check in both `PathSegment::parse` and `SafeRelativePath::parse` rejecting any raw value containing a literal `:` outright (none of `id`/`version`/`entry.wasm`/`entry.ui`/`permissions.filesystem` entries have a legitimate reason to contain one). Add tests covering an embedded colon (not drive-prefix position) for all affected fields, e.g. `"other-plugin:hidden"` for `id`/`version`, `"module:evil.wasm"` for `entry.wasm`, `"ui/index.html:evil"` for `entry.ui`, `"shared:payload"` for a `permissions.filesystem` entry.
+- **Çözüm (RESOLVED ise):** —
