@@ -1,0 +1,12 @@
+{
+  "id": "test.host-function-plugin",
+  "version": "1.0.0",
+  "name": "Host Function Fixture",
+  "entry": {
+    "wasm": "module.wasm",
+    "ui": "ui/index.html"
+  },
+  "permissions": {
+    "host_functions": ["hello_world"]
+  }
+}
