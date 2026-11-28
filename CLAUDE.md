@@ -48,6 +48,26 @@ Bir implementer agent'ının "bitti" demesi tek başına yeterli değildir — i
 
 **Kural:** Bir agent kendi ürettiği işin review task'ının owner'ı olamaz — reviewer her zaman farklı bir agent olmalı (security.md'deki "reviewer kendi bulgusunu onaylamaz" ayrımıyla aynı mantık).
 
+## GitHub Issue Workflow (durable, session'lar arası)
+
+Session-local Task sistemi (yukarıdaki lifecycle) tek konuşma içinde geçerli. Kalıcı/session'lar arası takip için aynı model **GitHub Issues**'a (`cagatayfidan/argoptic`, private) eşleniyor — repo zaten kurulu, label seti hazır (`gh label list --repo cagatayfidan/argoptic`).
+
+**Label seti:**
+- `area:rust-backend`, `area:plugin-runtime`, `area:frontend`, `area:design-system`, `area:sdk`, `area:qa` — implementasyon issue'sunu hangi developer agent'a yönlendireceğini işaretler.
+- `architecture`, `security`, `design` — karar/review agent'larından (architect/security/ui-designer) girdi gerektiğini işaretler.
+- `kind:review` — bu issue bir implementasyon değil, bir **sign-off sub-issue'u**.
+- `review:approved` / `review:changes-requested` — review sub-issue'u kapanırken verilen verdict.
+
+**Eşleme (session-local Task lifecycle → GitHub):**
+1. İmplementasyon issue'su aç: `gh issue create --title "..." --label area:rust-backend --repo cagatayfidan/argoptic` → bu **parent**.
+2. Aynı anda review sub-issue'su aç, parent'a bağla: `gh issue create --title "security review: <parent başlığı>" --label security,kind:review --parent <parent-issue-no> --repo cagatayfidan/argoptic`.
+3. İmplementasyon bitince parent issue kapanır (`gh issue close <parent-no>`) — bu, review sub-issue'unu otomatik "claimable" yapmaz (GitHub'da native bir tetikleyici yok), ben (orchestrator) bir sonraki dispatch turunda review agent'ını bu sub-issue'a yönlendiririm.
+4. Review agent'ı bulgularını **issue comment** olarak yazar (`gh issue comment <review-issue-no> --body "..."`), verdict'e göre `review:approved` veya `review:changes-requested` label'ını ekler, issue'yu kapatır.
+5. Downstream iş, review sub-issue'u `review:approved` ile kapanmadan açılmaz/başlamaz — bunu ben takip ederim (GitHub'ın "blocked by" issue dependency özelliği de ek olarak işaretlenebilir, ama zorunlu değil, gh CLI henüz bunun tam desteğini vermiyor).
+6. `review:changes-requested` durumunda: aynı sub-issue'ya `--reopen` yapılmaz, bunun yerine implementasyon issue'suna geri dönük yeni bir issue açılır (`area:*` label'ıyla, review yorumuna link vererek).
+
+**Sub-issue limiti not:** GitHub'da bir parent issue'ya en fazla 100 sub-issue eklenebiliyor. Bu yüzden her implementasyon issue'su kendi parent'ıdır — asla "tüm proje review'ları" gibi tek bir global epic'in sub-issue'u olarak açılmaz.
+
 ## Sentezleme
 
 Paralel çalışan agent'ların çıktıları çakışırsa (örn. architect bir şeyi onaylar ama security risk bulur), kendi başına birini geçersiz saymadan kullanıcıya trade-off'u göster ve karar ver. Agent çıktılarını `architecture-notes.md` / `design-guidelines.md` ile tutarlı hale getirmek senin (orchestrator) sorumluluğun — agent'lar kendi dosyalarını güncelliyor ama çakışan girdileri kullanıcıya sen taşıyorsun.
