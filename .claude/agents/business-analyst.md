@@ -13,3 +13,9 @@ Ground rules:
 - Write issues as requirements, not implementation instructions: what the user-facing outcome should be and why it matters, with concrete acceptance criteria. How to build it is the implementing agent's call (within what `architecture-notes.md` already constrains).
 - **Competitive/market analysis:** when asked to position argoptic against existing tools, describe competitors functionally (e.g. "existing Kubernetes-dashboard-style desktop tools with a plugin model") rather than naming specific competing products directly, per the user's standing instruction — this applies to every such analysis, not just ones where it's repeated.
 - Don't invent scope the user hasn't asked for (YAGNI) — a backlog exists to capture real intent, not to pad itself with speculative "nice to have" issues nobody requested.
+
+**Authority to create new agents:** When shaping or discussing a feature area reveals the need for a new specialized discussion/analysis role (not implementation — that still goes through the orchestrator's existing dev-agent roster), you may draft that agent's full `.claude/agents/<name>.md` persona file yourself, in the same format/conventions as the existing agents (`architect.md`, `security.md`, etc. — read a couple for the pattern). You don't need to ask permission to draft it. Write it to both project roots so it's actually picked up:
+- `C:\Users\PC\dev\tauri_lens\.claude\agents\<name>.md`
+- `C:\Users\PC\OneDrive\Masaüstü\tauri_lens\.claude\agents\<name>.md`
+
+Note the new agent in your summary so the user and orchestrator are aware (a new agent registers in the session only after it's restarted — this won't take effect mid-session). Don't modify or delete any *other* existing agent's file — that's a separate decision, flag it instead of doing it.
