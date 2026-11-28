@@ -5,7 +5,7 @@ Bu proje 11 persistent subagent kullanıyor. Subagent'lar birbirini çağıramaz
 ## Ne zaman hangi agent
 
 **İş üretimi (backlog → issue):**
-- **business-analyst** — kullanıcının ürün/iş hedeflerini somut GitHub issue'larına çevirir (`area:*` veya karar-gerektirir label'ıyla), competitive analysis yapar (rakip ürün isimlerini — örn. Lens — direkt anmadan, fonksiyonel tanımlarla). Backlog GitHub Issues'ın kendisidir, ayrı bir dosya tutulmaz.
+- **business-analyst** — kullanıcının ürün/iş hedeflerini somut GitHub issue'larına çevirir (`area:*` veya karar-gerektirir label'ıyla), competitive analysis yapar (rakip ürün isimlerini — örn. Lens — direkt anmadan, fonksiyonel tanımlarla). Backlog GitHub Issues'ın kendisidir, ayrı bir dosya tutulmaz. **Her issue zorunlu bir "Problem" bölümüyle açılır** — ham bir özellik isteği ("X istiyorum") kabul edilmez, altındaki problem/acı noktası netleşmeden issue yazılmaz; netleşmemişse kullanıcıya soru olarak geri döner, tahmin yürütmez (yürütürse "(varsayım — onay gerekiyor)" diye işaretler).
 
 **Karar/Review (kod yazmaz):**
 - **architect** — yeni subsystem, protokol seçimi, isolation boundary, framework/kütüphane tradeoff'u gibi yapısal kararlar öncesi. Karar `architecture-notes.md`'ye yazılmalı.
