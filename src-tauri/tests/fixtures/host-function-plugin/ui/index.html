@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+  <body style="font-family: sans-serif; margin: 0; padding: 12px;">
+    <button id="call">Call count_vowels("Argoptic plugin panel")</button>
+    <pre id="result" style="white-space: pre-wrap;"></pre>
+    <script>
+      document.getElementById('call').addEventListener('click', function () {
+        var requestId = Math.random().toString(36).slice(2);
+        document.getElementById('result').textContent = 'calling...';
+        window.addEventListener('message', function onMessage(event) {
+          if (!event.data || event.data.requestId !== requestId) return;
+          window.removeEventListener('message', onMessage);
+          var payload = 'result' in event.data ? event.data.result : event.data.error;
+          document.getElementById('result').textContent = JSON.stringify(payload);
+        });
+        window.parent.postMessage(
+          { type: 'call_wasm', requestId: requestId, fn: 'count_vowels', args: 'Argoptic plugin panel' },
+          '*'
+        );
+      });
+    </script>
+  </body>
+</html>

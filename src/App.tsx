@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Button } from "@/components/ui/button";
 import {
@@ -15,11 +15,26 @@ import { PluginPanel } from "@/components/PluginPanel";
 // the Rust side with `src-tauri/` as its working directory, so this is
 // relative to that.
 const FIXTURE_PLUGIN_ID = "test.host-function-plugin";
-const FIXTURE_MANIFEST_PATH = "tests/fixtures/host-function-plugin/manifest.json";
+const FIXTURE_PACKAGE_DIR = "tests/fixtures/host-function-plugin";
+const FIXTURE_MANIFEST_PATH = `${FIXTURE_PACKAGE_DIR}/manifest.json`;
 
 function App() {
   const [greetMsg, setGreetMsg] = useState("");
   const [name, setName] = useState("");
+
+  // The plugin-UI axum route (architecture-notes.md 4.4) only serves a
+  // plugin's *installed* `~/.argoptic` copy, not the raw fixture path
+  // `activate_plugin` uses for Wasm spawn — so install it here too. Reruns
+  // of `npm run tauri dev` hit `VersionAlreadyInstalled` every time after
+  // the first (architecture-notes.md 4.1: an installed version is never
+  // silently overwritten), which is the expected steady state, not an error.
+  useEffect(() => {
+    invoke("install_plugin", { packageDir: FIXTURE_PACKAGE_DIR }).catch((error: unknown) => {
+      if (!String(error).includes("already installed")) {
+        console.error("fixture plugin install failed:", error);
+      }
+    });
+  }, []);
 
   async function greet() {
     // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
