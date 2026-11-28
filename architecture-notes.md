@@ -200,6 +200,70 @@ Wasm'ın kendi memory-safety sandbox'ı yeterli görülmedi — **her plugin ken
 - Section 5.3 CI kontrol listesine yeni soft-flag kuralı (`plugin-gate-action` güncellemesi) — ayrı `area:sdk` issue.
 - `design-system-engineer` agent'ının sorumluluğu (CLAUDE.md): bu paketin kurulması, axum route wiring'i, component listesi dokümantasyonu.
 
+### 4.8 Cross-Platform Strateji — Process Spawn, Path Doğrulama, OS Kaynak Limiti (karar, Issue #61)
+
+**Bağlam:** README'nin "Current status"u ve mevcut test paketi şimdiye kadar yalnızca Windows'ta çalıştırılıp doğrulandı, ama proje tanımı ("cross-platform desktop platformu") buna rağmen macOS/Linux'u kapsıyor. Bu bölüm dört somut soruyu kapatır — hiçbiri section 4.3'ün Windows Job Object kararını geri almıyor veya gevşetmiyor, sadece onun yanına diğer platformlar için bir yer tutucu/abstraction ekliyor.
+
+**(a) Process spawn — karar: ek bir şey gerekmiyor.** `plugin_lifecycle.rs` ve `src-tauri/src/bin/plugin-host.rs`, spawn/pipe/kill için `tokio::process::Command`/`Child` kullanıyor — bu tokio'nun kendi process API'si, üç platformda da aynı davranır. Kodda gördüğümüz tek platform dallanması `plugin_host_exe_path()` (`plugin_lifecycle.rs`): Windows'ta `.exe` uzantısı ekliyor, diğerlerinde eklemiyor — bu doğru ve zorunlu, dokunulmayacak. Testlerdeki `cfg!(windows)` dallanmaları (`pid_is_running`, `hanging_command`, `fake_host_fetch_plugin_command`) sadece fixture seçimi (`tasklist`/`cmd`/`powershell` vs `kill -0`/`sh`), üretim kodunu etkilemiyor. Sonuç: bu eksen zaten platform-agnostic, YAGNI gereği hiçbir ek soyutlama eklenmiyor.
+
+**(b) Path ayracı / manifest doğrulama — karar: mevcut karakter whitelist'i aynen korunuyor, platforma göre gevşetilmiyor.** `manifest.rs`'teki `SafeRelativePath`/`PathSegment`, ayraç ayrıştırmasını elle yazılmış `\\`/`/` string kontrolüyle değil `Path::components()` (`Component::Normal/ParentDir/RootDir/Prefix`) ile yapıyor — zaten platform-agnostic, `std::path::Path`'in kendi platforma-özel ayrıştırmasına devrediliyor. `[A-Za-z0-9._-]` whitelist'i (issue #24) ise Windows-rezerve karakterleri de (`<>:"|?*`, ADS `:`) reddediyor — Unix'te bunlar path içinde teknik olarak zararsız. **Bu Unix için fazladan kısıtlama olarak kalacak, platforma özel gevşetme eklenmeyecek:** bir plugin paketi (manifest.json + .wasm + ui/) tek bir artifact olarak publish edilip her üç platforma aynı şekilde dağıtılıyor (Section 5); whitelist platforma göre değişseydi aynı manifest bir OS'ta geçerli, diğerinde geçersiz olurdu — plugin yazarının "bir kere yaz, her yerde kurulsun" beklentisini kırar ve Section 5.3'ün CI gate sonucunu hangi platformda çalıştığına bağlı hale getirirdi. Kazanç da yok: whitelist'teki karakter seti (harf/rakam/`.`/`_`/`-`) herhangi bir id/version/path için zaten yeterli. Tek, platform-bağımsız whitelist "en küçük mimari" ilkesine daha uygun — bu PR #53'te verilmiş kararın değişmediğinin, sadece cross-platform gerekçesinin de artık yazılı olduğunun teyidi.
+
+**(c) OS-seviyesi kaynak limiti — karar: `ProcessResourceLimiter` trait + Windows Job Object (plan, #26) + diğer platformlar için no-op stub.** Section 4.3 Windows Job Object'i zorunlu ikinci savunma hattı olarak tanımlıyor; bunu geri almadan, Windows dışı platformlarda aynı yerde bir şey çağrılabilir olsun diye ince bir arayüz tanımlanıyor — üç platformu da şimdi implement etmek YAGNI'ye aykırı, ama arayüzü şimdi koymamak ileride `PluginLifecycleManager::activate()`'i yeniden yazmayı gerektirir.
+
+Yeni modül: `src-tauri/src/resource_limits.rs` (diğer policy modülleri gibi `lib.rs`'e `mod resource_limits;` ile eklenir, `plugin_lifecycle`'ın kullandığı şekilde private kalır — `plugin-host` bu modülü asla görmez, karar mekanizması her zaman ana process'te).
+
+```rust
+/// architecture-notes.md 4.3/4.8 — extism'in epoch/memory limitine ek,
+/// OS-seviyesi ikinci savunma hattı. `PluginLifecycleManager`'a inject
+/// edilir (Arc<dyn ...>) ki testler platform-bağımlı davranış olmadan
+/// bir no-op mock kullanabilsin.
+pub trait ProcessResourceLimiter: Send + Sync {
+    /// `command.spawn()`'dan ÖNCE çağrılır — çocuk süreç henüz yokken
+    /// komuta bir şey iğnelemek gerektiğinde (örn. POSIX `pre_exec` hook'u
+    /// ile `setrlimit`, ki fork sonrası/exec öncesi çocuğun içinde çalışmak
+    /// zorunda). Varsayılan: no-op.
+    fn configure(&self, _command: &mut tokio::process::Command) {}
+
+    /// Başarılı bir spawn'dan HEMEN SONRA, canlı `child` ile çağrılır —
+    /// Windows Job Object ataması bir açık process handle'a ihtiyaç duyar,
+    /// bu da sadece spawn'dan sonra var olur, bu yüzden `configure`'da değil
+    /// burada yapılır. Varsayılan: no-op.
+    fn attach(&self, _child: &tokio::process::Child) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Host OS'a göre doğru concrete limiter'ı seçen TEK nokta — kod tabanında
+/// bundan başka hiçbir yer `cfg!(windows)` ile limiter seçmemeli.
+pub fn platform_resource_limiter() -> std::sync::Arc<dyn ProcessResourceLimiter> {
+    #[cfg(windows)]
+    { std::sync::Arc::new(windows_job_object::WindowsJobObjectLimiter::new()) }
+    #[cfg(not(windows))]
+    { std::sync::Arc::new(NoopResourceLimiter) }
+}
+
+struct NoopResourceLimiter;
+impl ProcessResourceLimiter for NoopResourceLimiter {}
+```
+
+- **Windows (`windows_job_object.rs`, issue #26 — zaten planlı, şimdi implement edilmiyor):** `windows` crate ile `CreateJobObjectW` + `SetInformationJobObject` (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`, CPU rate limiti, `JOB_OBJECT_LIMIT_ACTIVE_PROCESS=1`); `attach()` çocuğun `AsRawHandle` handle'ını `AssignProcessToJobObject`'e verir. `Cargo.toml`'a `[target.'cfg(windows)'.dependencies] windows = "..."` eklenmesi gerekir — bu, #26 implement edildiğinde yapılacak, bu PR'da eklenmiyor.
+- **Linux/macOS (`NoopResourceLimiter`, şimdilik):** İkisi de `#[cfg(not(windows))]` altında aynı no-op'u paylaşır — hiçbir OS-seviyesi ikinci hat yok, sadece extism'in epoch/memory limiti (section 4.3'ün "birinci hat"ı) çalışıyor. Bu açıkça bir bilinen eksiklik olarak işaretlenir (README "Current status"a satır eklenir), sessizce "cross-platform kaynak izolasyonu var" iddia edilmez.
+- **Gelecek adım (öncelik verildiğinde, ayrı issue'lar — şimdi implement edilmiyor):**
+  1. **rlimit, Linux + macOS için ortak ilk gerçek implementasyon** — `setrlimit(RLIMIT_AS, RLIMIT_CPU, RLIMIT_NPROC)`, tokio'nun Unix'e özel `CommandExt::pre_exec` hook'u ile `configure()` içinde kurulur. İkisi de POSIX olduğu için aynı kod yolu, ayrı Linux/macOS struct'ına gerek yok — bu, cgroups'tan ya da sandbox-exec'ten önce yapılması gereken, maliyeti en düşük adım (root/özel yetki gerektirmiyor).
+  2. **Linux cgroups v2** — çocuğun pid'ini kullanıcıya delege edilmiş bir cgroup slice'ının `memory.max`/`cpu.max`'ına yazmak; daha güçlü ama systemd-delegated cgroup erişimi (ya da root) gerektiriyor, masaüstü uygulamasının bunu varsayamayacağı bir altyapı ön şartı — bu yüzden rlimit'ten sonraki, isteğe bağlı güçlendirme.
+  3. **macOS `sandbox-exec`/App Sandbox profili** — en güçlü ama en ağır seçenek, aynı nedenle rlimit'ten sonraya bırakılıyor.
+
+**Çağrı noktası (tasarım, implement edilmiyor):** `PluginLifecycleManager` yeni bir `limiter: Arc<dyn ProcessResourceLimiter>` alanı alır (`new()` varsayılan olarak `platform_resource_limiter()` çağırır; testler no-op/mock inject edebilir — manifest/http client'ın zaten enjekte edildiği desene uyar). `activate()` içinde `command.spawn()`'dan önce `self.limiter.configure(&mut command)`, spawn başarılı olduktan sonra (stdin/stdout/stderr `take()` edilmeden önce) `self.limiter.attach(&child)` çağrılır.
+
+**(d) Build ortamı — README notu nasıl genişletilir.** README'deki "Building on Windows" bölümü (Git-Bash-vs-PowerShell/`link.exe` çakışması, `vcvars64.bat`) **Windows'a özel bir tuzak** — diğer platformlarda "doğru shell'den çalıştır" türünden bir eşdeğeri yok, bu yüzden kapsamlı bir yeniden yazım değil, kısa bir netleştirme yeterli: "Building on macOS/Linux" başlığı altında (1) macOS için Xcode Command Line Tools (`xcode-select --install`) gerektiği, (2) Linux için dağıtıma göre WebKitGTK/libsoup/libayatana-appindicator geliştirme paketleri gerektiği, ikisinin de zaten linklenen [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) sayfasında listelendiği, ve (3) bu iki platformda `cargo build`/`npm run tauri dev`'in herhangi bir POSIX shell'den sorunsuz çalıştığı (Windows'taki shell-seçimi tuzağının karşılığının olmadığı) belirtilir.
+
+**Etkilenen modüller (implementasyon değil, kapsam notu):**
+- Yeni modül: `src-tauri/src/resource_limits.rs` (trait + `platform_resource_limiter()` + `NoopResourceLimiter`), `lib.rs`'e `mod resource_limits;` eklenir.
+- `PluginLifecycleManager` (`plugin_lifecycle.rs`): yeni `limiter` alanı, `activate()`'te iki yeni çağrı noktası (`configure`/`attach`) — ayrı bir issue.
+- Windows Job Object implementasyonu (`windows_job_object.rs`, `Cargo.toml`'a `windows` crate) hâlâ issue #26'nın kapsamı, bu karar sadece onun oturacağı arayüzü tanımlıyor.
+- `README.md`: "Building on Windows" başlığının yanına kısa bir "Building on macOS/Linux" notu.
+- Henüz açılmamış, bu kararın gerektirdiği takip issue'ları: rlimit tabanlı Unix limiter, Linux cgroups v2 güçlendirmesi, macOS sandbox-exec güçlendirmesi — hepsi `area:security`/`area:cross-platform` etiketiyle, Windows Job Object (#26) tamamlandıktan sonra önceliklendirilecek.
+
 ---
 
 ## 5. Plugin Publish & Security Gate (CI/CD)
