@@ -1,4 +1,53 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+use std::sync::Arc;
+
+use axum::{
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+    Json, Router,
+};
+use serde::Serialize;
+use tauri::Manager;
+
+const AUTH_HEADER: &str = "x-argoptic-token";
+
+struct ServerState {
+    token: String,
+}
+
+/// Exposed to the frontend via `get_server_info` so it can reach the
+/// embedded axum server without the token ever being embedded in a URL.
+#[derive(Clone, Serialize)]
+struct ServerInfo {
+    port: u16,
+    token: String,
+}
+
+async fn health_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok" }))
+}
+
+async fn require_token(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    request: Request,
+    next: Next,
+) -> Response {
+    let provided = headers.get(AUTH_HEADER).and_then(|v| v.to_str().ok());
+    match provided {
+        Some(token) if token == state.token => next.run(request).await,
+        _ => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
+#[tauri::command]
+fn get_server_info(state: tauri::State<ServerInfo>) -> ServerInfo {
+    state.inner().clone()
+}
+
 #[tauri::command]
 fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
@@ -8,7 +57,40 @@ fn greet(name: &str) -> String {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![greet])
+        .invoke_handler(tauri::generate_handler![greet, get_server_info])
+        .setup(|app| {
+            // Bind synchronously (std socket) so the OS-assigned port is
+            // known before `setup` returns; the async server loop is then
+            // handed off to Tauri's existing tokio runtime.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            listener.set_nonblocking(true)?;
+            let port = listener.local_addr()?.port();
+
+            let token = uuid::Uuid::new_v4().to_string();
+            app.manage(ServerInfo {
+                port,
+                token: token.clone(),
+            });
+
+            let server_state = Arc::new(ServerState { token });
+            let router = Router::new()
+                .route("/api/health", get(health_handler))
+                .route_layer(middleware::from_fn_with_state(
+                    server_state.clone(),
+                    require_token,
+                ))
+                .with_state(server_state);
+
+            tauri::async_runtime::spawn(async move {
+                let listener = tokio::net::TcpListener::from_std(listener)
+                    .expect("failed to convert std listener to tokio listener");
+                if let Err(err) = axum::serve(listener, router).await {
+                    eprintln!("embedded server exited: {err}");
+                }
+            });
+
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
