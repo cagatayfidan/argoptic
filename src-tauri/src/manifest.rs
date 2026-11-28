@@ -108,6 +108,19 @@ impl PathSegment {
         &self.0
     }
 
+    /// Validates `raw` with the same single-segment/whitelist rules as
+    /// manifest deserialization. `pub(crate)` (not `pub`) so other
+    /// main-process-only code — e.g. the axum plugin-UI route, which
+    /// receives a plugin id straight from an HTTP path parameter — can
+    /// re-validate it exactly like a manifest's own `id`/`version` field,
+    /// without a second copy of the traversal/whitelist logic
+    /// (CODING_STANDARDS.md #9/#10). The less-trusted `plugin-host` binary
+    /// (a separate crate) has no reason to construct one directly, so this
+    /// stays crate-private rather than fully public.
+    pub(crate) fn new(raw: &str) -> Result<Self, String> {
+        Self::parse(raw)
+    }
+
     fn parse(raw: &str) -> Result<Self, String> {
         if raw.is_empty() {
             return Err("must not be empty".to_string());
