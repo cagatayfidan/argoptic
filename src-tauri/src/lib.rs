@@ -1,4 +1,5 @@
 mod manifest;
+mod plugin_lifecycle;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 use std::sync::Arc;
@@ -57,9 +58,14 @@ fn greet(name: &str) -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![greet, get_server_info])
+        .invoke_handler(tauri::generate_handler![
+            greet,
+            get_server_info,
+            plugin_lifecycle::activate_plugin
+        ])
+        .manage(Arc::new(plugin_lifecycle::PluginLifecycleManager::new()))
         .setup(|app| {
             // Bind synchronously (std socket) so the OS-assigned port is
             // known before `setup` returns; the async server loop is then
@@ -93,6 +99,20 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        // architecture-notes.md 4.3: no orphan plugin-host processes may
+        // survive app shutdown.
+        if let tauri::RunEvent::Exit = event {
+            let manager = app_handle
+                .state::<Arc<plugin_lifecycle::PluginLifecycleManager>>()
+                .inner()
+                .clone();
+            tauri::async_runtime::block_on(async move {
+                manager.shutdown_all().await;
+            });
+        }
+    });
 }
