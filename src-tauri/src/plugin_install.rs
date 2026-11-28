@@ -26,6 +26,16 @@ pub enum InstallError {
     /// that an existing version stays on disk, untouched, until a rollback
     /// or explicit reinstall decides otherwise.
     VersionAlreadyInstalled { id: String, version: String },
+    /// `new_id` differs from an already-installed plugin's directory name
+    /// only in case. NTFS is case-insensitive but case-preserving (`mkdir
+    /// Foo` then `mkdir foo` land in the same physical directory), so
+    /// `PathSegment` accepting both as distinct ids would let a second
+    /// plugin silently share — and once storage host-functions exist, read
+    /// and write — the first plugin's `plugins/<id>/` and
+    /// `plugin-data/<id>/` directories. That breaks the cross-plugin
+    /// isolation guarantee in architecture-notes.md 4.6, so this is rejected
+    /// outright rather than silently colliding on disk.
+    CaseInsensitiveIdCollision { new_id: String, existing_id: String },
     Io(io::Error),
 }
 
@@ -40,6 +50,14 @@ impl fmt::Display for InstallError {
                 f,
                 "plugin '{id}' version '{version}' is already installed"
             ),
+            InstallError::CaseInsensitiveIdCollision {
+                new_id,
+                existing_id,
+            } => write!(
+                f,
+                "plugin id '{new_id}' case-insensitively collides with already-installed plugin '{existing_id}' \
+                 (NTFS is case-insensitive but case-preserving, so these would be the same physical directory on disk)"
+            ),
             InstallError::Io(e) => write!(f, "install failed: {e}"),
         }
     }
@@ -50,9 +68,9 @@ impl std::error::Error for InstallError {
         match self {
             InstallError::Manifest(e) => Some(e),
             InstallError::Io(e) => Some(e),
-            InstallError::HomeDirUnavailable | InstallError::VersionAlreadyInstalled { .. } => {
-                None
-            }
+            InstallError::HomeDirUnavailable
+            | InstallError::VersionAlreadyInstalled { .. }
+            | InstallError::CaseInsensitiveIdCollision { .. } => None,
         }
     }
 }
@@ -114,7 +132,22 @@ pub(crate) fn install_plugin_into(
     let id = manifest.id.as_str().to_string();
     let version = manifest.version.as_str().to_string();
 
-    let plugin_root = root.join("plugins").join(&id);
+    let plugins_dir = root.join("plugins");
+    // `PathSegment` (manifest.rs) only rejects path separators/traversal/
+    // drive-prefixes/ADS-colons in `id` — it has no reason to also reject
+    // case variants of an id that's already on disk, since case-folding
+    // isn't a parsing concern. But NTFS *is* case-insensitive (while
+    // case-preserving), so two ids differing only in case would resolve to
+    // the same physical directory. Check that here, against real sibling
+    // directory names, before any directory for this install is created.
+    if let Some(existing_id) = find_case_insensitive_id_collision(&plugins_dir, &id)? {
+        return Err(InstallError::CaseInsensitiveIdCollision {
+            new_id: id,
+            existing_id,
+        });
+    }
+
+    let plugin_root = plugins_dir.join(&id);
     let version_dir = plugin_root.join("versions").join(&version);
     if version_dir.exists() {
         return Err(InstallError::VersionAlreadyInstalled { id, version });
@@ -138,6 +171,33 @@ pub(crate) fn install_plugin_into(
         version_dir,
         plugin_data_dir,
     })
+}
+
+/// Returns the real, on-disk name of an existing directory directly under
+/// `plugins_dir` that matches `id` case-insensitively but not exactly (e.g.
+/// `id = "foo"`, existing dir `"Foo"`), or `None` if there's no such
+/// collision. An exact (case-sensitive) match is not a collision here —
+/// that's the normal "this plugin is already installed, add another
+/// version" case, handled separately by the `version_dir.exists()` check.
+/// A missing `plugins_dir` (first-ever install) is not an error.
+fn find_case_insensitive_id_collision(
+    plugins_dir: &Path,
+    id: &str,
+) -> io::Result<Option<String>> {
+    let entries = match fs::read_dir(plugins_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name != id && name.to_lowercase() == id.to_lowercase() {
+            return Ok(Some(name.into_owned()));
+        }
+    }
+    Ok(None)
 }
 
 /// `active` pointer: architecture-notes.md 4.1 calls for a symlink, or,
@@ -310,6 +370,47 @@ mod tests {
         );
 
         fs::remove_dir_all(&package).ok();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn case_insensitive_id_collision_is_rejected() {
+        let root = unique_temp_dir("root-case-collision");
+
+        let package_foo = unique_temp_dir("pkg-case-foo");
+        write_fixture_package(&package_foo, "Foo", "1.0.0");
+        install_plugin_into(&package_foo, &root).expect("'Foo' install should succeed");
+
+        let package_lower_foo = unique_temp_dir("pkg-case-lower-foo");
+        write_fixture_package(&package_lower_foo, "foo", "2.0.0");
+        let result = install_plugin_into(&package_lower_foo, &root);
+        assert!(
+            matches!(
+                result,
+                Err(InstallError::CaseInsensitiveIdCollision { ref new_id, ref existing_id })
+                    if new_id == "foo" && existing_id == "Foo"
+            ),
+            "expected CaseInsensitiveIdCollision('foo' vs 'Foo'), got {result:?}"
+        );
+        // NOTE: `root.join("plugins").join("foo").exists()` is NOT a useful
+        // assertion here — on NTFS it would be `true` regardless, because
+        // `foo` and the already-installed `Foo` are the same physical
+        // directory. That's exactly the collision this check exists to
+        // prevent, so instead assert on the thing that must NOT have
+        // happened: the rejected install's own version never got written.
+        assert!(
+            !root
+                .join("plugins")
+                .join("Foo")
+                .join("versions")
+                .join("2.0.0")
+                .exists(),
+            "rejected 'foo'@2.0.0 install must not write a version directory, \
+             case-insensitively colliding with 'Foo' or not"
+        );
+
+        fs::remove_dir_all(&package_foo).ok();
+        fs::remove_dir_all(&package_lower_foo).ok();
         fs::remove_dir_all(&root).ok();
     }
 
